@@ -27,8 +27,17 @@ pi install git:github.com/lucaslz2020/pi-workbuddy-hub
 pi install ~/.pi/agent/extensions/workbuddy-hub
 ```
 
-装完 `/reload` 或重开 pi，敲 `/wb` 看到账号列表就成功；`/model` 里应该已经有
-`workbuddy/*` 和 `workbuddy-global/*` 两套模型。
+装完 `/reload` 或重开 pi，敲 `/wb` 看到账号列表就成功。
+
+> **先登录、再激活，模型才会出现**（pi 1.7+ 只列出在 `auth.json` 里有凭据的 provider）：
+>
+> 1. `/login workbuddy` / `/login workbuddy-global`，或 `/wb add` 从桌面端导入 / 粘贴 token ——
+>    **`/wb add` 只是入库，不写 `auth.json`**；
+> 2. 之后要选这个号来用，必须 `/wb use <id|昵称>`（或者扫码登录本身会直接激活）。
+>
+> 做完 `/model` 里才会有 `workbuddy/*` 和 `workbuddy-global/*` 的模型。`/wb doctor` 会检查
+> 两个 provider 的 `auth.json` 槽位：显示 `⚠ auth.json 没有可用凭据槽位` 时按提示 `/wb use` 即可。
+> 反过来，`/wb logout` 会删掉对应槽位，模型**再次消失**是预期行为，不是扩展坏了。
 
 也可以直接丢进 `~/.pi/agent/extensions/workbuddy-hub/`，pi 启动时自动发现，无需 `pi install`。
 
@@ -158,9 +167,10 @@ PI_WORKBUDDY_DEBUG=1 pi
 | `/wb failover on\|off` | 开关自动换号（默认开） |
 | `/wb failover reset` | 清空所有冷却 |
 | `/wb sync` | 重新扫描三个来源 |
-| `/wb add` | 添加账号（桌面端导入 / 粘凭据 JSON / 粘裸 token） |
+| `/wb add` | 添加账号（桌面端导入 / 粘凭据 JSON / 粘裸 token）。只入库，不激活；提示里会告诉你还要 `/wb use` |
 | `/wb rm <id\|昵称>` | 删除账号簿里的账号（vault 与桌面端不动） |
-| `/wb doctor` | 诊断：来源文件、token 到期、**积分余额**、refreshToken、at-rest 密钥、故障状态 |
+| `/wb doctor` | 诊断：来源文件、token 到期、**积分余额**、refreshToken、at-rest 密钥（含探测失败原因）、**provider 准入（auth.json 槽位）**、故障状态 |
+| `/wb key` | at-rest 密钥诊断：来源（`app`/`env`/`file`）、探测过的可执行文件候选、与 keyblob 是否匹配、上次失败原因（不含密钥） |
 | `/wb auto [on\|off\|HH:MM]` | session 内每天自动签到（默认 09:05） |
 
 ## 账号从哪来
@@ -171,18 +181,49 @@ PI_WORKBUDDY_DEBUG=1 pi
 |---|---|---|
 | vault | `~/.pi/agent/workbuddy/workbuddy-vault/<region>/*.json` | `/login workbuddy` 扫码进来的，与 provider 共用 |
 | 账号簿 | `~/.pi/agent/workbuddy/multi/*.json` | 桌面端导入、手贴 token、刷新后的新 token |
-| 桌面端 | `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` | **只读镜像**，永不回写 |
+| 桌面端 | 见下表（国内版 `workbuddy-desktop.info`、国际版 `workbuddy-desktop-ai.info`） | **只读镜像**，永不回写 |
+
+桌面端 live 文件的位置（账号层与 provider 共用 `src/desktop.ts` 里的同一套候选规则）：
+
+| 系统 | 目录（每个目录下两个文件名都查） | 文件名 |
+|---|---|---|
+| macOS | `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/` | `workbuddy-desktop.info`（国内版）、`workbuddy-desktop-ai.info`（国际版 WorkBuddy AI） |
+| Windows | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\`、`%APPDATA%\…\auth\`（默认 `~/AppData/Local`、`~/AppData/Roaming`） | 同上 |
+| Linux | `$XDG_CONFIG_HOME/CodeBuddyExtension/Data/Public/auth/`（默认 `~/.config/…`）**和** `$XDG_DATA_HOME/CodeBuddyExtension/Data/Public/auth/`（默认 `~/.local/share/…`，Arch 系统包放这里） | 同上 |
+
+- 两个文件名可以同时存在（国内版 + 国际版客户端都登录了）：`/wb` 会把两个都列出来，区域由凭据里的 `domain` 判定（`www.workbuddy.ai` / `*.codebuddy.ai` → 国际版），不靠文件名猜。
+- `WORKBUDDY_AUTH_FILE` 仍然优先级最高：设置了就**只**读它指向的那一个文件（兼容旧的单文件覆盖用法；双客户端同时用就不要设它）。
 
 ### 桌面端为什么要先取密钥
 
-macOS 的 WorkBuddy 5.3.8+ 把 `accessToken` / `refreshToken` / `nickname` 加密成
-`{"$wbEncrypted":1,"envelope":"…"}`，密钥只在客户端进程内。取一次：
+macOS / Windows 的 WorkBuddy 5.3.8+ 把 `accessToken` / `refreshToken` / `nickname` 加密成
+`{"$wbEncrypted":1,"envelope":"…"}`，密钥只在客户端进程内。扩展启动时会**自动**以
+`ELECTRON_RUN_AS_NODE=1` 跑一次桌面端主程序向它要密钥；拿不到时再试 `WORKBUDDY_AT_REST_KEY`、
+`~/.workbuddy-account-hub/at-rest-key`、`~/.workbuddy/at-rest-key`。
+
+自动探测的顺序（`src/at-rest.ts` 的 `appExecutableCandidates()`）：
+
+1. `WORKBUDDY_APP_EXECUTABLE`（用户显式指定，排第一）；
+2. **Windows 版本化安装**（5.12.x 默认 `%ProgramFiles%\WorkBuddy\`）：`versions\<ver>\WorkBuddy-app.exe` /
+   `WorkBuddyAI-app.exe`，`activation.record` 指向的当前版本排最前，其余按版本号倒序；
+3. Windows legacy 名字 `WorkBuddy.exe` / `WorkBuddyAI.exe`：**必须**同目录有 Electron 特征
+   （`resources\app.asar` 或 `icudtl.dat`），否则跳过 —— 版本化布局根目录那个 544 KB 的
+   `WorkBuddy.exe` 是 .NET 启动器，不是 Electron 主进程，执行它拿不到密钥；
+4. Linux：`/opt/WorkBuddy/workbuddy`、`/opt/WorkBuddyAI/workbuddy` 等常见位置；
+5. macOS：`/Applications/WorkBuddy.app` 等 App bundle。
+
+拿不到密钥时的兜底一次性提取（三个平台都可用）：
 
 ```bash
 node bin/extract-at-rest-key.mjs
 ```
 
-会短暂起一个带 inspector 的第二实例，调原生模块拿 `atRestSecretKey`，不碰正在运行的客户端、不改任何文件。取到的密钥在 `~/.workbuddy-account-hub/at-rest-key`，并会与 `~/.workbuddy/keyblob` 的 `protectorKeyId` 校验。
+- **macOS**：会短暂起一个带 inspector 的第二实例，调原生模块拿 `atRestSecretKey`，不碰正在运行的客户端。
+- **Windows / Linux**：不需要 inspector —— 脚本按上面的顺序自动找 Electron 主程序，以 `ELECTRON_RUN_AS_NODE=1`
+  跑 `-e` 取 `loggerGet()` 的 JSON，并校验输出真的是 JSON（探到 .NET 启动器会明确报「输出不是 JSON」而不是
+  像以前那样直接退出）。也可先 `set WORKBUDDY_APP_EXECUTABLE=<真正的主程序>` 再跑。
+- 取到的密钥在 `~/.workbuddy-account-hub/at-rest-key`，并会与 `~/.workbuddy/keyblob` 的 `protectorKeyId` 校验。
+- 仍然失败时跑 `/wb key` 或 `/wb doctor`：会显示探测过的候选路径、最终选中的 exe、上次失败的 stdout/stderr 片段（绝不打印密钥本身）。
 
 **解密的关键是 AAD**（比密钥更容易踩）：
 
@@ -211,6 +252,9 @@ node bin/extract-at-rest-key.mjs
 provider 按账号分文件写 vault，多号扫码不互相覆盖。
 
 **3. 手贴 token** — `/wb add`，交互式选。
+
+> 从桌面端导入或粘贴进来的账号只是进了账号簿；**要用它的模型必须再 `/wb use <id|昵称>`** 把凭据写进
+> `auth.json`（pi 只列出有凭据的 provider，见「安装」一节的说明）。`/wb add` 成功后的提示里会直接告诉你这一步。
 
 ## 签到（无人值守）
 
@@ -278,7 +322,8 @@ node bin/checkin.mjs --only 主账号
 | `src/fields.ts` | 上游字段的 snake/camel 双拼写读取 | `checkin.ts` / `provider/checkin.ts` / `store.ts` / `oauth.ts` 各一份 |
 | `src/jsonfile.ts` | 状态文件原子读写 + 备份 | `accounts.ts` / `switch.ts` / `failover.ts` / `provider/auth.ts` 各一份 |
 | `src/time.ts` | 北京日、明天 00:00、剩余天数 | `accounts.ts` / `failover.ts` / `runner.ts` 各一份 |
-| `src/at-rest.ts` | 桌面端加密字段 + 两条密钥来源 | 账号层与 `provider/at-rest.ts` 各一份实现 |
+| `src/at-rest.ts` | 桌面端加密字段 + 两条密钥来源 + 可执行文件候选/探测失败诊断 | 账号层与 `provider/at-rest.ts` 各一份实现 |
+| `src/desktop.ts` | 桌面端凭据文件路径候选（平台 × 文件名，唯一一份） | `accounts.ts` 的 `desktopAuthPath()` 与 `provider/auth.ts` 的 `defaultDesktopAuthDirs()` 各一份 |
 | `src/accounts.ts` | 账号池：三条来源、解析/序列化、签到记录 | 与 `provider/auth.ts` 重复 |
 | `src/checkin.ts` | 签到协议 + token 续期（**唯一一份**） | `provider/checkin.ts` 是第二份 → 已删除 |
 | `src/runner.ts` | 一个账号怎么跑、批量并发、兜底重试、只查不领 | CLI 自己写了一份 dry-run |

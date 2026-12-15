@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.1.6] — 2026-12-15
+
+### 修复
+
+- **Windows 版本化安装取不到 at-rest 密钥 / 提示只给 macOS 脚本**（[#2](https://github.com/lucaslz2020/pi-workbuddy-hub/issues/2)）：
+  5.12.x 的 per-machine 安装把真正的 Electron 主进程放在 `%ProgramFiles%\WorkBuddy\versions\<ver>\WorkBuddy-app.exe`，
+  根目录的 `WorkBuddy.exe` 是 .NET 启动器（无视 `ELECTRON_RUN_AS_NODE` / `-e`，只打印 `activation-log` 并返回 0），
+  以前候选先命中了启动器、`JSON.parse` 抛错又被 `ensureAtRestKey()` 的 `catch {}` 吞掉，表现就是一句
+  「本机还没有 at-rest 密钥」。
+  - `appExecutableCandidates()` 现在先枚举 `versions\<ver>\` 下的 `WorkBuddy-app.exe` / `WorkBuddyAI-app.exe`
+    （`activation.record` 指向的当前版本最前，其余按版本号倒序），再考虑 legacy 名字；
+  - legacy `WorkBuddy.exe` / `WorkBuddyAI.exe` 必须同目录有 Electron 特征（`resources\app.asar` 或 `icudtl.dat`）才算候选，
+    没有就跳过 —— .NET 启动器不会再抢占第一名；`WORKBUDDY_APP_EXECUTABLE` 仍然优先级最高；
+  - 失败原因不再被吞：记录探到的 exe 以及 stdout/stderr 前 160 字节（如「输出不是 JSON（stdout 前 160 字节：activation-log launch …）」），
+    `/wb key` 与 `/wb doctor` 可以查看密钥来源、探测过的候选路径、keyblob 是否匹配和上次失败原因（不含密钥本身）；
+  - 加密凭据缺密钥的提示按平台给（Windows 提示 `WORKBUDDY_APP_EXECUTABLE` 指向 `*-app.exe`、`/wb key` 看详情），
+    不再让 Windows/Linux 用户去跑一个只会退出说「仅用于 macOS」的脚本；
+  - `bin/extract-at-rest-key.mjs` 补齐 Windows / Linux：走 `ELECTRON_RUN_AS_NODE=1` 自动探测并提取，
+    输出不是 JSON 时明确报告，不再直接 `exit(1)`。
+- **Linux 找不到桌面端凭据与可执行文件**（[#3](https://github.com/lucaslz2020/pi-workbuddy-hub/issues/3)）：
+  - 新增 `src/desktop.ts` 作为桌面端凭据路径的**唯一一份**规则，账号层与 provider 共用；
+    Linux 同时查 `$XDG_CONFIG_HOME`（默认 `~/.config`）和 `$XDG_DATA_HOME`（默认 `~/.local/share`），
+    并保留 `WORKBUDDY_AUTH_FILE` 的最高优先级；
+  - Linux 可执行文件候选加入 `/opt/WorkBuddy/workbuddy`（及 `/opt/WorkBuddyAI/workbuddy` 等），
+    仍允许 `WORKBUDDY_APP_EXECUTABLE` 覆盖。
+- **国际版（WorkBuddy AI）登录态文件 `workbuddy-desktop-ai.info` 未被识别**（[#4](https://github.com/lucaslz2020/pi-workbuddy-hub/issues/4)）：
+  桌面端凭据候选同时包含 `workbuddy-desktop.info` 与 `workbuddy-desktop-ai.info`（所有平台目录 × 两个文件名），
+  两个文件可同时存在：账号层合并列出全部，provider 按凭据自身 `domain`（`regionOf()`）区分国内/国际。
+- **`/wb add` 之后 `/model` 里没有 WorkBuddy 模型**（[#2](https://github.com/lucaslz2020/pi-workbuddy-hub/issues/2) 附带问题）：
+  pi 1.7+ 只列出在 `auth.json` 里有凭据的 provider，而 `/wb add` 只写账号簿（`multi/`），不写 `auth.json`。
+  - `/wb add` 成功后的提示明确写出还要 `/wb use <id>`，并说清当前 `workbuddy` / `workbuddy-global` 槽位是空的还是另一个号；
+    账号已经是激活号时提示已激活；
+  - `/wb doctor` 新增「provider 准入」一节：检查两个 provider 的 `auth.json` 槽位，有账号但没槽位时明确写
+    「pi 1.7+ 不会列出该 provider 的模型，执行 /wb use 激活」；
+  - `/wb use` 成功后会尽力调用 pi 的 `modelRegistry.refresh({ providers })` 让当前会话的模型快照立刻更新；
+  - `/wb logout [cn|global]` 现在会**删除对应区域在 `auth.json` 里的槽位**（先备份、只删本扩展的键，不动别的 provider）；
+    登出后模型从列表消失是预期行为，界面提示里也这么写；
+  - README「安装」「加账号」「账号从哪来」补全了 `/wb add` → `/wb use` → `/model` 的先后关系，以及三个平台的文件位置表、
+    自动取密钥的候选顺序与 `WORKBUDDY_APP_EXECUTABLE` / `WORKBUDDY_AT_REST_KEY` / `WORKBUDDY_AUTH_FILE` 的用法。
+- `WorkBuddyCredentialStore` 构造函数去掉 TS 参数属性，Node 22/24 下 `npm run unittest` 也能直接跑（以前会报
+  `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`）。
+- 新增回归测试 `test/issues-2-3-4.test.mjs`（15 个用例）：Linux 双 XDG 根与 `WORKBUDDY_AUTH_FILE` 优先级、
+  国内/国际文件名与区域判定、Windows 版本化布局与 .NET 启动器过滤、Linux `/opt/WorkBuddy/workbuddy` 候选、
+  探测失败可见、`/wb add` 提示、`/wb doctor` 准入检查、`/wb logout` 清槽位、`/wb key` 不含密钥。
+
 ## [0.1.5] — 2026-11-17
 
 ### 修复
