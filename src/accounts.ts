@@ -33,6 +33,7 @@ import {
   readField,
   type AtRestKey,
 } from './at-rest.ts'
+import { desktopAuthCandidates } from './desktop.ts'
 import { regionOf, type Region } from './upstream.ts'
 
 /** 一个账号完整的可用凭据（与 provider 的 `WorkBuddyCredential` 结构兼容）。 */
@@ -264,25 +265,11 @@ function readBookAccounts(): Account[] {
   return readAccountsFrom(bookDir(), 'book')
 }
 
-/** 桌面端 live 文件路径（平台相关，内部用）。 */
-function desktopAuthPath(): string {
-  const override = process.env['WORKBUDDY_AUTH_FILE']
-  if (override !== undefined && override.trim() !== '') return override.trim()
-  const home = process.env['HOME'] ?? homedir()
-  const relative = ['CodeBuddyExtension', 'Data', 'Public', 'auth']
-  if (process.platform === 'win32') {
-    const local = process.env['LOCALAPPDATA'] ?? join(home, 'AppData', 'Local')
-    return join(local, ...relative, 'workbuddy-desktop.info')
-  }
-  if (process.platform === 'linux') {
-    const config = process.env['XDG_CONFIG_HOME'] ?? join(home, '.config')
-    return join(config, ...relative, 'workbuddy-desktop.info')
-  }
-  return join(home, 'Library', 'Application Support', ...relative, 'workbuddy-desktop.info')
-}
-
 export interface DesktopReadResult {
+  /** 第一个可读的桌面端账号（兼容旧调用方）。 */
   account?: Account
+  /** 全部可读的桌面端账号。 */
+  accounts?: Account[]
   /** 为什么读不到（给人看，不含 token）。 */
   reason?: string
   /** 文件存在且含加密字段，但本机没有 at-rest 密钥。 */
@@ -290,22 +277,61 @@ export interface DesktopReadResult {
 }
 
 /**
- * 桌面端当前登录。平台路径与 provider 一致。
- * 加密字段（Windows/macOS 5.6.0+）解不了就明确报「读不了」，而不是装作未登录。
+ * 桌面端当前登录（全部可读的 live 文件）。
+ *
+ * 候选路径来自 `desktop.ts`（唯一一份规则）：Windows `%LOCALAPPDATA%`/`%APPDATA%`，
+ * Linux `$XDG_CONFIG_HOME` 与 `$XDG_DATA_HOME`（issue #3），`WORKBUDDY_AUTH_FILE` 优先。
+ * 加密字段解不了就明确报「读不了」，而不是装作未登录。
  */
 export function readDesktopAccount(key: AtRestKey | undefined = cachedAtRestKey()): DesktopReadResult {
-  const filePath = desktopAuthPath()
-  if (!existsSync(filePath)) return { reason: `未安装/未登录桌面端（不存在 ${filePath}）` }
-
-  let text: string
-  try {
-    text = readFileSync(filePath, 'utf8')
-  } catch {
-    return { reason: `读不了桌面端凭据（${filePath}）：macOS 隐私保护或权限不足（TCC）` }
+  const candidates = desktopAuthCandidates()
+  const existing = candidates.filter(filePath => existsSync(filePath))
+  if (existing.length === 0) {
+    const listed = candidates.length <= 2
+      ? candidates.join(' 或 ')
+      : `${candidates.slice(0, 2).join('、')} 等 ${candidates.length} 个位置`
+    return { reason: `未安装/未登录桌面端（不存在 ${listed}）` }
   }
 
-  const encrypted = containsEncryptedField(text)
-  if (encrypted && key === undefined) {
+  const accounts: Account[] = []
+  let encryptedButLocked = false
+  let mismatch = false
+  let unreadable: string | undefined
+  let noToken = false
+
+  for (const filePath of existing) {
+    let text: string
+    try {
+      text = readFileSync(filePath, 'utf8')
+    } catch {
+      unreadable = `读不了桌面端凭据（${filePath}）：macOS 隐私保护或权限不足（TCC）`
+      continue
+    }
+
+    const encrypted = containsEncryptedField(text)
+    if (encrypted && key === undefined) {
+      encryptedButLocked = true
+      continue
+    }
+    if (encrypted && key !== undefined && keyMatchesDevice(key.key) === false) {
+      mismatch = true
+      continue
+    }
+
+    const credential = parseCredentialDocument(text, key)
+    if (credential === undefined) {
+      if (encrypted) encryptedButLocked = true
+      else noToken = true
+      continue
+    }
+    accounts.push(makeAccount(credential, 'desktop', filePath))
+  }
+
+  if (accounts.length > 0) {
+    return { account: accounts[0], accounts }
+  }
+
+  if (encryptedButLocked) {
     return {
       encrypted: true,
       reason: '桌面端凭据已加密，本机还没有 at-rest 密钥。\n'
@@ -313,22 +339,17 @@ export function readDesktopAccount(key: AtRestKey | undefined = cachedAtRestKey(
         + '    或直接 /wb add 粘贴明文 token',
     }
   }
-  if (encrypted && key !== undefined && keyMatchesDevice(key.key) === false) {
+  if (mismatch) {
     return {
       encrypted: true,
       reason: '桌面端凭据已加密，但本机密钥与 ~/.workbuddy/keyblob 不匹配'
         + '（客户端重装过？）。请重新提取：node bin/extract-at-rest-key.mjs',
     }
   }
-
-  const credential = parseCredentialDocument(text, key)
-  if (credential === undefined) {
-    return {
-      encrypted,
-      reason: encrypted ? '桌面端凭据已加密，但用本机密钥解不开' : '桌面端凭据里没有可用 accessToken',
-    }
+  if (unreadable !== undefined) return { reason: unreadable }
+  return {
+    reason: noToken ? '桌面端凭据里没有可用 accessToken' : '桌面端凭据里没有可用凭据',
   }
-  return { account: makeAccount(credential, 'desktop', filePath) }
 }
 
 /** 按 id / uid / uin / 昵称在一个列表里找账号（命令层用）。 */
@@ -409,8 +430,10 @@ export function listAccounts(): Account[] {
       byId.set(account.id, account)
     }
   }
-  const desktop = readDesktopAccount(key).account
-  if (desktop !== undefined && !byId.has(desktop.id)) byId.set(desktop.id, desktop)
+  const desktop = readDesktopAccount(key).accounts ?? []
+  for (const account of desktop) {
+    if (!byId.has(account.id)) byId.set(account.id, account)
+  }
   return mergeSameAccount([...byId.values()]).sort((a, b) => a.label.localeCompare(b.label, 'zh-Hans-CN'))
 }
 

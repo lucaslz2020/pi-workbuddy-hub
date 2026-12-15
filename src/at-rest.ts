@@ -146,14 +146,21 @@ const APP_EXECUTABLE_ENV = 'WORKBUDDY_APP_EXECUTABLE'
 const KEY_FETCH_TIMEOUT_MS = 10_000
 
 /** Windows 上可执行文件的名字。 */
-const APP_EXECUTABLE_NAMES: readonly string[] = ['WorkBuddy.exe', 'WorkBuddyAI.exe']
+const LEGACY_APP_EXECUTABLE_NAMES: readonly string[] = ['WorkBuddy.exe', 'WorkBuddyAI.exe']
 
-/** Windows 安装目录（相对 %LOCALAPPDATA% / ProgramFiles）。 */
+/** Windows 安装目录（相对 %LOCALAPPDATA% / ProgramFiles / ProgramW6432 等）。 */
 const WINDOWS_APP_SUBDIRECTORIES: readonly (readonly string[])[] = [
   ['Programs', 'WorkBuddy'],
   ['WorkBuddy'],
   ['Programs', 'WorkBuddyAI'],
   ['WorkBuddyAI'],
+]
+
+/** Linux 系统包 / 官方安装的常见主程序位置（issue #3）。 */
+const LINUX_APP_CANDIDATES: readonly string[] = [
+  '/opt/WorkBuddy/workbuddy',
+  '/opt/WorkBuddyAI/workbuddy',
+  '/opt/workbuddy/workbuddy',
 ]
 
 /** macOS 上可能的 App bundle 名。 */
@@ -173,21 +180,25 @@ function macosBundleExecutable(bundle: string): string | undefined {
   return existsSync(executable) ? executable : undefined
 }
 
-/** 桌面端可执行文件的候选路径，按探测顺序。 */
-function appExecutableCandidates(
+/**
+ * 桌面端可执行文件的候选路径，按探测顺序（issue #3：Linux 系统包安装位置）。
+ *
+ *   1. `WORKBUDDY_APP_EXECUTABLE`（用户显式指定）
+ *   2. Linux：`/opt/WorkBuddy/workbuddy` 等常见位置、`~/.local/bin/workbuddy`
+ *   3. macOS App bundle
+ */
+export function appExecutableCandidates(
   platform: NodeJS.Platform = process.platform,
   home: string = homedir(),
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const candidates: (string | undefined)[] = [env[APP_EXECUTABLE_ENV]?.trim()]
   if (platform === 'win32') {
-    const bases = [env['LOCALAPPDATA']?.trim(), env['ProgramFiles']?.trim(), env['ProgramFiles(x86)']?.trim()]
-      .filter((base): base is string => base !== undefined && base !== '')
-    for (const base of bases) {
-      for (const subdirectory of WINDOWS_APP_SUBDIRECTORIES) {
-        for (const name of APP_EXECUTABLE_NAMES) {
-          // 这些是 Windows 路径，不能用宿主的 path.join（它跟随运行平台）
-          candidates.push(`${base}\\${[...subdirectory, name].join('\\')}`)
+    for (const name of LEGACY_APP_EXECUTABLE_NAMES) {
+      for (const base of [env['LOCALAPPDATA'], env['ProgramFiles'], env['ProgramFiles(x86)']]) {
+        const trimmed = base?.trim()
+        if (trimmed !== undefined && trimmed !== '') {
+          for (const sub of WINDOWS_APP_SUBDIRECTORIES) candidates.push(`${trimmed}\\${[...sub, name].join('\\')}`)
         }
       }
     }
@@ -198,12 +209,25 @@ function appExecutableCandidates(
         macosBundleExecutable(join(home, 'Applications', name)),
       )
     }
+  } else if (platform === 'linux') {
+    candidates.push(...LINUX_APP_CANDIDATES)
+    candidates.push(join(home, '.local', 'bin', 'workbuddy'))
   }
   return candidates.filter((candidate): candidate is string => candidate !== undefined && candidate !== '')
 }
 
+/** 最近一次探测：候选、最终选中的 exe、失败原因（给 `/wb key` / `/wb doctor` 看）。 */
+export interface AppExecutableProbe {
+  platform: NodeJS.Platform
+  candidates: string[]
+  selected?: string
+}
+
+let lastExecutableProbe: AppExecutableProbe | undefined
+let lastKeyFailure: string | undefined
+
 /** 第一个真实存在的候选。 */
-function findAppExecutable(
+export function findAppExecutable(
   platform: NodeJS.Platform = process.platform,
   home: string = homedir(),
   env: NodeJS.ProcessEnv = process.env,
@@ -212,6 +236,11 @@ function findAppExecutable(
     if (existsSync(candidate)) return candidate
   }
   return undefined
+}
+
+function snippet(text: string, max = 160): string {
+  const flat = text.replace(/\s+/gu, ' ').trim()
+  return flat.length <= max ? flat : `${flat.slice(0, max)}…`
 }
 
 /** 以纯 Node 模式跑一次 App，让它把密钥 payload 打到 stdout。 */
@@ -230,12 +259,14 @@ function fetchKeyPayload(executable: string): Promise<string> {
       },
       (error, stdout, stderr) => {
         if (error !== null) {
-          reject(new Error(`WorkBuddy 桌面端没有给出 at-rest 密钥（${stderr.trim() || error.message}）`))
+          const why = stderr.trim() !== '' ? snippet(stderr) : error.message
+          reject(new Error(`执行 ${executable} 失败：${why}`))
           return
         }
         const payload = stdout.trim()
         if (payload === '') {
-          reject(new Error('WorkBuddy 桌面端返回了空的 at-rest 密钥 payload'))
+          const why = stderr.trim() === '' ? '' : `（stderr：${snippet(stderr)}）`
+          reject(new Error(`WorkBuddy 桌面端返回了空的 at-rest 密钥 payload：${executable}${why}`))
           return
         }
         resolve(payload)
@@ -258,10 +289,33 @@ function secretFromPayload(payloadJson: string): string {
   return secret
 }
 
-async function fromDesktopApp(): Promise<AtRestKey | undefined> {
-  const executable = findAppExecutable()
-  if (executable === undefined) return undefined
-  const secret = secretFromPayload(await fetchKeyPayload(executable))
+async function fromDesktopApp(): Promise<AtRestKey> {
+  const platform = process.platform
+  const candidates = appExecutableCandidates(platform, homedir(), process.env)
+  const executable = candidates.find(candidate => existsSync(candidate))
+  lastExecutableProbe = {
+    platform,
+    candidates,
+    ...(executable === undefined ? {} : { selected: executable }),
+  }
+  if (executable === undefined) {
+    throw new Error('密钥探测失败：没有找到 WorkBuddy 桌面端可执行文件'
+      + '（可用 WORKBUDDY_APP_EXECUTABLE 指定真正的 Electron 主程序；/wb key 查看探测过的路径）')
+  }
+  let payload: string
+  try {
+    payload = await fetchKeyPayload(executable)
+  } catch (error) {
+    throw new Error(`密钥探测失败：${error instanceof Error ? error.message : String(error)}`)
+  }
+  let secret: string
+  try {
+    secret = secretFromPayload(payload)
+  } catch {
+    // 最常见：探到了 Windows 的 .NET 启动器 WorkBuddy.exe —— 它无视 ELECTRON_RUN_AS_NODE，
+    // 只把 activation-log 打到 stdout 并返回 0。把输出片段带出来，别让失败无声无息（issue #2）。
+    throw new Error(`密钥探测失败：${executable} 的输出不是 JSON（stdout 前 160 字节：${snippet(payload)}）`)
+  }
   return { key: deriveKey(secret), origin: 'app', secret }
 }
 
@@ -297,11 +351,18 @@ export function ensureAtRestKey(): Promise<AtRestKey | undefined> {
 
   inflight = (async (): Promise<AtRestKey | undefined> => {
     const explicit = fromEnvOrFile()
-    if (explicit !== undefined) return explicit
+    if (explicit !== undefined) {
+      lastKeyFailure = undefined
+      return explicit
+    }
     try {
-      return await fromDesktopApp()
-    } catch {
-      // 没装/装的是老版本/原生模块变了：都算「拿不到」，由上层给可操作提示
+      const resolved = await fromDesktopApp()
+      lastKeyFailure = undefined
+      return resolved
+    } catch (error) {
+      // 没装/装的是老版本/原生模块变了：都算「拿不到」，由上层给可操作提示。
+      // 但失败原因必须留下来（探到的 exe、stdout/stderr 片段），不能再静默吞掉（issue #2）。
+      lastKeyFailure = error instanceof Error ? error.message : String(error)
       return undefined
     }
   })().then((resolved) => {
@@ -314,15 +375,49 @@ export function ensureAtRestKey(): Promise<AtRestKey | undefined> {
   return inflight
 }
 
-/** 给人看的密钥状态 —— 不含密钥本身。 */
+/** 最近一次自动探测失败的原因（没有失败时 undefined）。 */
+export function describeAtRestKeyFailure(): string | undefined {
+  return lastKeyFailure
+}
+
+/** 给人看的密钥状态 —— 不含密钥本身。失败时带上原因，不再是一句无用的「未提取」。 */
 export function describeAtRestKey(): string {
   if (cached === undefined) {
-    return '未提取（桌面端凭据若为明文则不需要）'
+    if (lastKeyFailure === undefined) return '未提取（桌面端凭据若为明文则不需要）'
+    return `未提取（${lastKeyFailure}）`
   }
   const origin = cached.origin === 'app' ? '读自桌面端' : cached.origin === 'env' ? `环境变量 ${AT_REST_KEY_ENV}` : '密钥文件'
   const matches = keyMatchesDevice(cached.key)
   const verdict = matches === true ? '与本机匹配' : matches === false ? '与本机不匹配' : '本机未知'
   return `已就绪（${origin}，${verdict}）`
+}
+
+/** `/wb key`：密钥来源、探测过的候选路径、与本机 keyblob 是否匹配（不含密钥本身）。 */
+export function describeAtRestKeyDiagnostics(): string[] {
+  const lines: string[] = [`at-rest 密钥：${describeAtRestKey()}`]
+  lines.push(`密钥文件候选：${atRestKeyPaths().join('  /  ')}`)
+  lines.push(`环境变量 ${AT_REST_KEY_ENV}：${(process.env[AT_REST_KEY_ENV] ?? '').trim() === '' ? '未设置' : '已设置'}`)
+  const explicitExe = (process.env[APP_EXECUTABLE_ENV] ?? '').trim()
+  lines.push(`环境变量 ${APP_EXECUTABLE_ENV}：${explicitExe === '' ? '未设置' : explicitExe}`)
+  const probe = lastExecutableProbe
+  if (probe !== undefined) {
+    lines.push(`桌面端主程序（${probe.platform}）：${probe.selected ?? '未找到'}`)
+    lines.push(`探测过的候选（${probe.candidates.length}）：`)
+    for (const candidate of probe.candidates) lines.push(`  · ${candidate}`)
+  } else {
+    lines.push('桌面端主程序：尚未探测（需要至少调用一次 ensureAtRestKey）')
+  }
+  if (lastKeyFailure !== undefined) lines.push(`上次探测失败：${lastKeyFailure}`)
+  return lines
+}
+
+/** 重置缓存（测试用；也方便未来在需要时强制重新探测）。 */
+export function resetAtRestKeyCache(): void {
+  cached = undefined
+  inflight = undefined
+  failedAtMs = 0
+  lastKeyFailure = undefined
+  lastExecutableProbe = undefined
 }
 
 // ---------------------------------------------------------------------------

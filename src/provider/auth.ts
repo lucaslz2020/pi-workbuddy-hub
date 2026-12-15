@@ -37,6 +37,7 @@ import {
 import { writeJsonAtomic, writeJsonQuietly } from '../jsonfile.ts'
 import { regionOf, type Region } from '../upstream.ts'
 import type { AtRestKey } from '../at-rest.ts'
+import { desktopAuthCandidates, WORKBUDDY_AUTH_FILE_ENV } from '../desktop.ts'
 
 /** provider 视角的凭据：账号凭据 + 来源标记。 */
 export interface WorkBuddyCredential extends AccountCredential {
@@ -46,42 +47,8 @@ export interface WorkBuddyCredential extends AccountCredential {
   filePath?: string
 }
 
-/** 桌面端 live 文件的名字。 */
-const WORKBUDDY_LIVE_FILENAME = 'workbuddy-desktop.info'
-
-/** 覆盖桌面端 auth 文件位置。 */
-export const WORKBUDDY_AUTH_FILE_ENV = 'WORKBUDDY_AUTH_FILE'
-
-function nonEmpty(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
-}
-
-/** 桌面端 auth 文件的平台默认目录。 */
-function defaultDesktopAuthDirs(
-  platform: NodeJS.Platform = process.platform,
-  home: string = homedir(),
-  env: NodeJS.ProcessEnv = process.env,
-): string[] {
-  const tail = ['CodeBuddyExtension', 'Data', 'Public', 'auth']
-  if (platform === 'darwin') return [join(home, 'Library', 'Application Support', ...tail)]
-  if (platform === 'win32') {
-    const local = nonEmpty(env['LOCALAPPDATA']) ?? join(home, 'AppData', 'Local')
-    const roaming = nonEmpty(env['APPDATA']) ?? join(home, 'AppData', 'Roaming')
-    return [join(local, ...tail), join(roaming, ...tail)]
-  }
-  if (platform === 'linux') {
-    const config = nonEmpty(env['XDG_CONFIG_HOME']) ?? join(home, '.config')
-    return [join(config, ...tail)]
-  }
-  return []
-}
-
-/** live 文件的候选绝对路径清单，按探测顺序。 */
-function desktopAuthCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
-  const fromEnv = nonEmpty(env[WORKBUDDY_AUTH_FILE_ENV])
-  if (fromEnv !== undefined) return [fromEnv]
-  return defaultDesktopAuthDirs(process.platform, homedir(), env).map(dir => join(dir, WORKBUDDY_LIVE_FILENAME))
-}
+/** 覆盖桌面端 auth 文件位置（单文件；与账号层共用 `desktop.ts` 的规则）。 */
+export { WORKBUDDY_AUTH_FILE_ENV }
 
 export interface ReadCredentialResult {
   credential?: WorkBuddyCredential
@@ -99,7 +66,7 @@ export function readDesktopCredential(
   env: NodeJS.ProcessEnv = process.env,
 ): ReadCredentialResult {
   const skipped: ReadCredentialResult['skipped'] = []
-  for (const filePath of desktopAuthCandidates(env)) {
+  for (const filePath of desktopAuthCandidates(process.platform, env['HOME'] ?? homedir(), env)) {
     if (!existsSync(filePath)) {
       skipped.push({ path: filePath, reason: '不存在' })
       continue
