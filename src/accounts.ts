@@ -280,8 +280,9 @@ export interface DesktopReadResult {
  * 桌面端当前登录（全部可读的 live 文件）。
  *
  * 候选路径来自 `desktop.ts`（唯一一份规则）：Windows `%LOCALAPPDATA%`/`%APPDATA%`，
- * Linux `$XDG_CONFIG_HOME` 与 `$XDG_DATA_HOME`（issue #3），`WORKBUDDY_AUTH_FILE` 优先。
- * 加密字段解不了就明确报「读不了」，而不是装作未登录。
+ * Linux `$XDG_CONFIG_HOME` 与 `$XDG_DATA_HOME`，两个文件名
+ * `workbuddy-desktop.info` / `workbuddy-desktop-ai.info`（issue #4）；`WORKBUDDY_AUTH_FILE` 优先。
+ * 加密字段解不了就明确报「读不了」并带上探测失败原因，而不是装作未登录。
  */
 export function readDesktopAccount(key: AtRestKey | undefined = cachedAtRestKey()): DesktopReadResult {
   const candidates = desktopAuthCandidates()

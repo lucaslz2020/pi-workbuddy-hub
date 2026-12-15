@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * WorkBuddy macOS at-rest 密钥一次性提取脚本。
+ * WorkBuddy 桌面端 at-rest 密钥一次性提取脚本（macOS / Windows / Linux）。
  *
  * 背景：WorkBuddy macOS 客户端把登录态文件（workbuddy-desktop.info）中的
  * accessToken / refreshToken 等字段用 AES-256-GCM 加密，密钥
@@ -21,7 +21,9 @@
  *      slot.protectorKeyId（确认密钥与本机匹配）；
  *   5. 写入密钥文件（0600 权限）。
  *
- * 用法：node scripts/extract-mac-at-rest-key.mjs   （需 Node ≥ 21，内置 WebSocket/fetch）
+ * 用法：node bin/extract-at-rest-key.mjs   （macOS 需 Node ≥ 21，内置 WebSocket/fetch）
+ * Windows / Linux：自动找 Electron 主程序（版本化布局 versions\<ver>\*-app.exe、/opt/WorkBuddy/workbuddy），
+ * 用 ELECTRON_RUN_AS_NODE=1 跑 -e 取 loggerGet()；也可用 WORKBUDDY_APP_EXECUTABLE 指定。
  * 说明：全程只会短暂启动一个被断点暂停的 WorkBuddy 第二实例，不会影响正在运行的客户端。
  */
 
@@ -29,24 +31,165 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 const APP = "/Applications/WorkBuddy.app/Contents/MacOS/Electron";
 const KEY_OUT = path.join(os.homedir(), ".workbuddy-account-hub", "at-rest-key");
 const KEYBLOB = path.join(os.homedir(), ".workbuddy", "keyblob");
 const PORT = 9231;
 
-if (process.platform !== "darwin") {
-  console.error("本脚本仅用于 macOS（Windows 版登录态是明文，无需提取）。");
-  process.exit(1);
-}
-if (!fs.existsSync(APP)) {
-  console.error(`未找到 WorkBuddy: ${APP}`);
+function fail(msg) {
+  console.error("✗ " + msg);
   process.exit(1);
 }
 
-function fail(msg) {
-  console.error("✗ " + msg);
+function snippet(text, max = 160) {
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  return flat.length <= max ? flat : flat.slice(0, max) + "…";
+}
+
+/**
+ * Electron 主程序特征：同目录有 resources/app.asar 或 icudtl.dat。
+ * Windows 版本化安装的根目录有一个 .NET 启动器 WorkBuddy.exe，它不是 Electron；
+ * 对它执行 ELECTRON_RUN_AS_NODE / -e 只会打出 activation-log 并返回 0（issue #2）。
+ */
+function looksLikeElectron(exe) {
+  const dir = path.dirname(exe);
+  return fs.existsSync(path.join(dir, "resources", "app.asar")) || fs.existsSync(path.join(dir, "icudtl.dat"));
+}
+
+function electronCandidates() {
+  const env = process.env;
+  const list = [];
+  const explicit = (env.WORKBUDDY_APP_EXECUTABLE ?? "").trim();
+  if (explicit) list.push({ path: explicit, trusted: true });
+
+  if (process.platform === "win32") {
+    const bases = [env.LOCALAPPDATA, env.ProgramFiles, env["ProgramFiles(x86)"], env.ProgramW6432]
+      .map(v => (v ?? "").trim()).filter(Boolean);
+    const subdirs = [["Programs", "WorkBuddy"], ["WorkBuddy"], ["Programs", "WorkBuddyAI"], ["WorkBuddyAI"]];
+    const seen = new Set();
+    for (const base of bases) {
+      for (const sub of subdirs) {
+        const root = path.join(base, ...sub);
+        if (seen.has(root)) continue;
+        seen.add(root);
+        // 1) 版本化布局：versions\<ver>\WorkBuddy(-app)?.exe（按版本号倒序，activation.record 指的放最前）
+        const versionsDir = path.join(root, "versions");
+        let versions = [];
+        try {
+          versions = fs.readdirSync(versionsDir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name);
+        } catch {}
+        let current;
+        try {
+          const m = /\b(\d+\.\d+\.\d+(?:\.\d+)?)\b/.exec(fs.readFileSync(path.join(root, "activation.record"), "utf8"));
+          current = m?.[1];
+        } catch {}
+        versions.sort((a, b) => (a === current ? -1 : b === current ? 1 : b.localeCompare(a, undefined, { numeric: true })) );
+        for (const v of versions) {
+          for (const name of ["WorkBuddy-app.exe", "WorkBuddyAI-app.exe"]) {
+            const exe = path.join(versionsDir, v, name);
+            if (fs.existsSync(exe)) list.push({ path: exe, trusted: true });
+          }
+        }
+        // 2) legacy 根目录（必须过 Electron 特征校验）
+        for (const name of ["WorkBuddy.exe", "WorkBuddyAI.exe"]) {
+          const exe = path.join(root, name);
+          if (fs.existsSync(exe) && looksLikeElectron(exe)) list.push({ path: exe, trusted: false });
+        }
+      }
+    }
+  } else if (process.platform === "linux") {
+    for (const exe of ["/opt/WorkBuddy/workbuddy", "/opt/WorkBuddyAI/workbuddy", "/opt/workbuddy/workbuddy", path.join(os.homedir(), ".local/bin/workbuddy")]) {
+      if (fs.existsSync(exe)) list.push({ path: exe, trusted: false });
+    }
+  }
+  return list.filter((c, i, all) => all.findIndex(x => x.path === c.path) === i);
+}
+
+function verifyAndSave(secret) {
+  const got = crypto.createHash("sha256").update(crypto.createHash("sha256").update(secret, "utf8").digest()).digest("hex").slice(0, 16);
+  let want;
+  try {
+    want = JSON.parse(fs.readFileSync(KEYBLOB, "utf8"))?.slots?.[0]?.protectorKeyId;
+  } catch {}
+  if (want && got !== want) {
+    console.error(`! 密钥校验不一致（算得 ${got}，keyblob 期望 ${want}）—— 可能不是本机的密钥`);
+    return false;
+  }
+  if (want) console.log(`✓ 密钥校验通过（protectorKeyId=${got}）`);
+  fs.mkdirSync(path.dirname(KEY_OUT), { recursive: true });
+  fs.writeFileSync(KEY_OUT, secret + "\n", { mode: 0o600 });
+  console.log(`✓ 已写入 ${KEY_OUT}`);
+  return true;
+}
+
+/** Windows / Linux：直接以 ELECTRON_RUN_AS_NODE=1 跑主程序的 -e，拿 loggerGet() 的 JSON。 */
+async function extractViaNodeMode() {
+  const candidates = electronCandidates();
+  if (candidates.length === 0) {
+    fail("没有找到 WorkBuddy 的 Electron 主程序。\n"
+      + "  请把环境变量 WORKBUDDY_APP_EXECUTABLE 指向真正的主程序后重试：\n"
+      + "    Windows 版本化安装：<安装目录>\\versions\\<版本>\\WorkBuddy-app.exe（不是根目录的 WorkBuddy.exe）\n"
+      + "    Linux 系统包：/opt/WorkBuddy/workbuddy");
+  }
+  const source = "try{process.stdout.write(process._linkedBinding('electron_browser_workbuddy_storage').loggerGet())}"
+    + "catch(e){process.exitCode=3;process.stderr.write(String(e&&e.message||e))}";
+  const failures = [];
+  for (const candidate of candidates) {
+    if (!candidate.trusted && !looksLikeElectron(candidate.path)) {
+      failures.push(`${candidate.path}：缺少 Electron 特征（resources/app.asar、icudtl.dat），跳过`);
+      continue;
+    }
+    console.log(`… 尝试 ${candidate.path}`);
+    const out = spawnSync(candidate.path, ["-e", source], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+      encoding: "utf8",
+      timeout: 10_000,
+      windowsHide: true,
+      maxBuffer: 1024 * 1024,
+    });
+    if (out.error || (out.status !== 0 && out.status !== null)) {
+      failures.push(`${candidate.path}：${snippet(out.stderr || out.error?.message || `exit=${out.status}`)}`);
+      continue;
+    }
+    const payload = (out.stdout ?? "").trim();
+    if (!payload) {
+      failures.push(`${candidate.path}：stdout 为空${out.stderr ? `（stderr：${snippet(out.stderr)}）` : ""}`);
+      continue;
+    }
+    let secret;
+    try {
+      let parsed = JSON.parse(payload);
+      if (typeof parsed === "string") parsed = JSON.parse(parsed);
+      secret = parsed?.atRestSecretKey;
+    } catch {
+      failures.push(`${candidate.path}：输出不是 JSON（stdout 前 160 字节：${snippet(payload)}）—— 可能是 .NET 启动器而不是 Electron 主程序`);
+      continue;
+    }
+    if (!secret) {
+      failures.push(`${candidate.path}：payload 里没有 atRestSecretKey`);
+      continue;
+    }
+    if (verifyAndSave(secret)) {
+      console.log("完成。扩展现在可以解密桌面端登录态；也可以把该值放到 WORKBUDDY_AT_REST_KEY。");
+      return;
+    }
+    process.exitCode = 1;
+    return;
+  }
+  fail("没能从桌面端取到 at-rest 密钥：\n  · " + failures.join("\n  · "));
+}
+
+if (process.platform !== "darwin") {
+  // Windows / Linux：不需要 macOS 的 inspector 流程，直接走 ELECTRON_RUN_AS_NODE 自动探测（issue #2、#3）
+  await extractViaNodeMode();
+  process.exit(process.exitCode ?? 0);
+}
+
+if (!fs.existsSync(APP)) {
+  console.error(`未找到 WorkBuddy: ${APP}`);
+  console.error("  可用 WORKBUDDY_APP_EXECUTABLE 指向主程序，或 /wb key 查看扩展探测过的路径。");
   process.exit(1);
 }
 

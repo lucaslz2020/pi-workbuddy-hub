@@ -43,7 +43,7 @@
 
 import { execFile } from 'node:child_process'
 import { createDecipheriv, createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -145,8 +145,11 @@ const APP_EXECUTABLE_ENV = 'WORKBUDDY_APP_EXECUTABLE'
 
 const KEY_FETCH_TIMEOUT_MS = 10_000
 
-/** Windows 上可执行文件的名字。 */
+/** Windows legacy 安装里可执行文件的名字（可能是 .NET 启动器，需要 Electron 特征校验）。 */
 const LEGACY_APP_EXECUTABLE_NAMES: readonly string[] = ['WorkBuddy.exe', 'WorkBuddyAI.exe']
+
+/** Windows 版本化布局（`versions\<ver>\`）里真正的 Electron 主进程名（issue #2）。 */
+const VERSIONED_APP_EXECUTABLE_NAMES: readonly string[] = ['WorkBuddy-app.exe', 'WorkBuddyAI-app.exe']
 
 /** Windows 安装目录（相对 %LOCALAPPDATA% / ProgramFiles / ProgramW6432 等）。 */
 const WINDOWS_APP_SUBDIRECTORIES: readonly (readonly string[])[] = [
@@ -181,39 +184,124 @@ function macosBundleExecutable(bundle: string): string | undefined {
 }
 
 /**
- * 桌面端可执行文件的候选路径，按探测顺序（issue #3：Linux 系统包安装位置）。
+ * 同一个目录里是不是 Electron 主进程：看 Electron 的随包特征文件。
  *
- *   1. `WORKBUDDY_APP_EXECUTABLE`（用户显式指定）
- *   2. Linux：`/opt/WorkBuddy/workbuddy` 等常见位置、`~/.local/bin/workbuddy`
- *   3. macOS App bundle
+ * Windows 5.12.x 的 per-machine 安装在 `<root>\WorkBuddy.exe` 放了一个 544 KB 的
+ * .NET 启动器（不是 Electron），真正的 200 MB 主进程在 `versions\<ver>\WorkBuddy-app.exe`。
+ * 对启动器执行 `ELECTRON_RUN_AS_NODE=1 … -e …` 只会打印 activation 日志并返回 0，
+ * 之后 JSON.parse 失败、密钥被当成「没有」。所以 legacy 名字必须过这一关（issue #2）。
+ */
+function hasElectronSignature(directory: string): boolean {
+  return existsSync(join(directory, 'resources', 'app.asar')) || existsSync(join(directory, 'icudtl.dat'))
+}
+
+function visibleEntries(directory: string): string[] {
+  try {
+    return readdirSync(directory, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name)
+  } catch {
+    return []
+  }
+}
+
+/** `activation.record` 里的当前版本号（本机形如 `WB-ACTIVATION-1 / 3 / healthy / 5.12.3 / - / 0`）。 */
+function activationRecordVersion(root: string): string | undefined {
+  try {
+    const text = readFileSync(join(root, 'activation.record'), 'utf8')
+    const match = /\b(\d+\.\d+\.\d+(?:\.\d+)?)\b/u.exec(text)
+    return match?.[1]
+  } catch {
+    return undefined
+  }
+}
+
+/** Windows：一个安装根目录下的版本化主程序，当前版本排最前，其余按版本号倒序。 */
+function versionedExecutables(root: string): string[] {
+  const versionsDir = join(root, 'versions')
+  const versions = visibleEntries(versionsDir)
+  if (versions.length === 0) return []
+  const current = activationRecordVersion(root)
+  const ordered = [...versions].sort((a, b) => {
+    if (a === current) return -1
+    if (b === current) return 1
+    return b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' })
+  })
+  const out: string[] = []
+  for (const version of ordered) {
+    const dir = join(versionsDir, version)
+    for (const name of VERSIONED_APP_EXECUTABLE_NAMES) {
+      const executable = join(dir, name)
+      if (existsSync(executable)) out.push(executable)
+    }
+  }
+  return out
+}
+
+/**
+ * 桌面端可执行文件的候选路径，按探测顺序。
+ *
+ * 顺序要点（issue #2）：
+ *   1. `WORKBUDDY_APP_EXECUTABLE`（用户显式指定，不再校验特征文件）
+ *   2. 版本化布局的 `*-app.exe` —— **所有安装根**的这些候选都排在 legacy 启动器之前
+ *   3. legacy 名字的 `WorkBuddy.exe` / `WorkBuddyAI.exe`，但必须同目录有 Electron 特征
+ *      （`resources/app.asar` 或 `icudtl.dat`），否则跳过（.NET 启动器）
+ *   4. Linux 的 `/opt/WorkBuddy/workbuddy` 等常见位置
+ *   5. macOS App bundle
  */
 export function appExecutableCandidates(
   platform: NodeJS.Platform = process.platform,
   home: string = homedir(),
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
-  const candidates: (string | undefined)[] = [env[APP_EXECUTABLE_ENV]?.trim()]
+  const explicit = env[APP_EXECUTABLE_ENV]?.trim()
+  const versioned: string[] = []
+  const legacy: string[] = []
+  const others: string[] = []
+
   if (platform === 'win32') {
-    for (const name of LEGACY_APP_EXECUTABLE_NAMES) {
-      for (const base of [env['LOCALAPPDATA'], env['ProgramFiles'], env['ProgramFiles(x86)']]) {
-        const trimmed = base?.trim()
-        if (trimmed !== undefined && trimmed !== '') {
-          for (const sub of WINDOWS_APP_SUBDIRECTORIES) candidates.push(`${trimmed}\\${[...sub, name].join('\\')}`)
+    const bases = [
+      env['LOCALAPPDATA']?.trim(),
+      env['ProgramFiles']?.trim(),
+      env['ProgramFiles(x86)']?.trim(),
+      env['ProgramW6432']?.trim(),
+    ].filter((base): base is string => base !== undefined && base !== '')
+    const seenRoots = new Set<string>()
+    for (const base of bases) {
+      for (const subdirectory of WINDOWS_APP_SUBDIRECTORIES) {
+        // 用宿主 path.join：真实 win32 运行时它就是 win32.join；测试可在 POSIX 上构造假布局
+        const root = join(base, ...subdirectory)
+        if (seenRoots.has(root)) continue
+        seenRoots.add(root)
+        versioned.push(...versionedExecutables(root))
+        for (const name of LEGACY_APP_EXECUTABLE_NAMES) {
+          const executable = join(root, name)
+          if (!existsSync(executable)) continue
+          // 存在但不是 Electron（.NET 启动器 / 更新服务）：不是可用候选
+          if (!hasElectronSignature(root)) continue
+          legacy.push(executable)
         }
       }
     }
   } else if (platform === 'darwin') {
     for (const name of MACOS_APP_BUNDLE_NAMES) {
-      candidates.push(
-        macosBundleExecutable(join('/Applications', name)),
-        macosBundleExecutable(join(home, 'Applications', name)),
+      others.push(
+        macosBundleExecutable(join('/Applications', name)) ?? '',
+        macosBundleExecutable(join(home, 'Applications', name)) ?? '',
       )
     }
   } else if (platform === 'linux') {
-    candidates.push(...LINUX_APP_CANDIDATES)
-    candidates.push(join(home, '.local', 'bin', 'workbuddy'))
+    others.push(...LINUX_APP_CANDIDATES)
+    others.push(join(home, '.local', 'bin', 'workbuddy'))
   }
-  return candidates.filter((candidate): candidate is string => candidate !== undefined && candidate !== '')
+
+  const candidates = [
+    explicit,
+    ...versioned,
+    ...legacy,
+    ...others,
+  ].filter((candidate): candidate is string => candidate !== undefined && candidate !== '')
+  return [...new Set(candidates)]
 }
 
 /** 最近一次探测：候选、最终选中的 exe、失败原因（给 `/wb key` / `/wb doctor` 看）。 */
