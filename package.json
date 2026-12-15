@@ -42,7 +42,7 @@
     "tidy": "node bin/tidy.mjs",
     "typecheck": "npx --yes -p typescript@5 tsc -p tsconfig.check.json --noEmit",
     "checkbins": "node --check bin/checkin.mjs && node --check bin/extract-at-rest-key.mjs",
-    "unittest": "node --experimental-transform-types --test test/*.test.mjs",
+    "unittest": "node --test test/*.test.mjs",
     "test": "npm run typecheck && npm run checkbins && npm run unittest",
     "prepublishOnly": "npm test"
   },

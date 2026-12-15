@@ -56,10 +56,14 @@ export class WorkBuddyCredentialStore {
    */
   private resolvedFrom: string | undefined
 
-  constructor(
-    private readonly region: Region,
-    private readonly log?: (message: string) => void,
-  ) {}
+  private readonly region: Region
+  private readonly log?: (message: string) => void
+
+  // 显式字段 + 赋值（不用 TS 参数属性）：Node 22/24 的 --experimental-transform-types 不支持参数属性。
+  constructor(region: Region, log?: (message: string) => void) {
+    this.region = region
+    this.log = log
+  }
 
   getRegion(): Region {
     return this.region
