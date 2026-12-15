@@ -28,6 +28,7 @@ import { optional } from './fields.ts'
 import {
   cachedAtRestKey,
   containsEncryptedField,
+  describeAtRestKeyFailure,
   ensureAtRestKey,
   keyMatchesDevice,
   readField,
@@ -268,7 +269,7 @@ function readBookAccounts(): Account[] {
 export interface DesktopReadResult {
   /** 第一个可读的桌面端账号（兼容旧调用方）。 */
   account?: Account
-  /** 全部可读的桌面端账号。 */
+  /** 全部可读的桌面端账号（国内版 + 国际版文件可能同时存在，issue #4）。 */
   accounts?: Account[]
   /** 为什么读不到（给人看，不含 token）。 */
   reason?: string
@@ -276,12 +277,32 @@ export interface DesktopReadResult {
   encrypted?: boolean
 }
 
+/** 平台相关的取密钥提示（issue #2：Windows/Linux 上只说 macOS 脚本等于给死路）。 */
+function atRestKeyHint(platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'darwin') {
+    return '    取密钥（一次性，需 Node ≥ 21）：node bin/extract-at-rest-key.mjs\n'
+      + '    或直接 /wb add 粘贴明文 token'
+  }
+  if (platform === 'win32') {
+    return '    Windows：让 WORKBUDDY_APP_EXECUTABLE 指向真正的 Electron 主程序\n'
+      + '    （版本化安装里是 ...\\WorkBuddy\\versions\\<ver>\\WorkBuddy-app.exe，不是根目录的 .NET 启动器 WorkBuddy.exe），\n'
+      + '    或运行 node bin/extract-at-rest-key.mjs 自动探测并提取；/wb key 查看探测详情与失败原因。\n'
+      + '    也可以直接 /wb add 粘贴明文 token。'
+  }
+  if (platform === 'linux') {
+    return '    Linux：让 WORKBUDDY_APP_EXECUTABLE 指向桌面端主程序（常见为 /opt/WorkBuddy/workbuddy），\n'
+      + '    或运行 node bin/extract-at-rest-key.mjs 自动探测并提取；/wb key 查看探测详情与失败原因。\n'
+      + '    也可以直接 /wb add 粘贴明文 token。'
+  }
+  return '    取密钥：node bin/extract-at-rest-key.mjs，或直接 /wb add 粘贴明文 token'
+}
+
 /**
  * 桌面端当前登录（全部可读的 live 文件）。
  *
  * 候选路径来自 `desktop.ts`（唯一一份规则）：Windows `%LOCALAPPDATA%`/`%APPDATA%`，
  * Linux `$XDG_CONFIG_HOME` 与 `$XDG_DATA_HOME`，两个文件名
- * `workbuddy-desktop.info` / `workbuddy-desktop-ai.info`（issue #4）；`WORKBUDDY_AUTH_FILE` 优先。
+ * `workbuddy-desktop.info` / `workbuddy-desktop-ai.info`；`WORKBUDDY_AUTH_FILE` 优先。
  * 加密字段解不了就明确报「读不了」并带上探测失败原因，而不是装作未登录。
  */
 export function readDesktopAccount(key: AtRestKey | undefined = cachedAtRestKey()): DesktopReadResult {
@@ -333,18 +354,20 @@ export function readDesktopAccount(key: AtRestKey | undefined = cachedAtRestKey(
   }
 
   if (encryptedButLocked) {
+    const failure = describeAtRestKeyFailure()
+    const tried = existing.join('、')
     return {
       encrypted: true,
-      reason: '桌面端凭据已加密，本机还没有 at-rest 密钥。\n'
-        + '    取密钥（一次性，需 Node ≥ 21）：node bin/extract-at-rest-key.mjs\n'
-        + '    或直接 /wb add 粘贴明文 token',
+      reason: '桌面端凭据已加密，本机还没有 at-rest 密钥'
+        + (tried === '' ? '' : `（已找到 ${tried}）`)
+        + (failure === undefined ? '' : `。\n    ${failure}`)
+        + `\n${atRestKeyHint()}`,
     }
   }
   if (mismatch) {
     return {
       encrypted: true,
-      reason: '桌面端凭据已加密，但本机密钥与 ~/.workbuddy/keyblob 不匹配'
-        + '（客户端重装过？）。请重新提取：node bin/extract-at-rest-key.mjs',
+      reason: `桌面端凭据已加密，但本机密钥与 ~/.workbuddy/keyblob 不匹配（客户端重装过？）。\n${atRestKeyHint()}`,
     }
   }
   if (unreadable !== undefined) return { reason: unreadable }

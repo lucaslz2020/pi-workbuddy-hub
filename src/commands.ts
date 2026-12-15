@@ -19,6 +19,7 @@ import {
   hasStableIdentity,
   listAccounts,
   parseCredentialDocument,
+  piAgentDir,
   readDesktopAccount,
   readRecords,
   recordKey,
@@ -29,7 +30,7 @@ import {
   type AccountCredential,
   type DayRecord,
 } from './accounts.ts'
-import { describeAtRestKey } from './at-rest.ts'
+import { describeAtRestKey, describeAtRestKeyDiagnostics } from './at-rest.ts'
 import {
   clearFault,
   faultSummary,
@@ -42,6 +43,7 @@ import {
 } from './failover.ts'
 import { BillingError, fetchCreditBalanceLookup, refreshCredential, type CreditLookup } from './checkin.ts'
 import { beijingDay } from './time.ts'
+import { readJsonObject } from './jsonfile.ts'
 import { displayContext, resolveMaskLevel, type DisplayContext, type MaskLevel } from './mask.ts'
 import {
   daysLeftOf,
@@ -61,6 +63,7 @@ import {
 } from './switch.ts'
 import { doctorBlock, outcomeIcon, outcomeText, overviewTable, regionLabel, sourceLabel, type Row } from './view.ts'
 import { clearLocalCredentials, refreshModelCatalog } from './provider/register.ts'
+import { join } from 'node:path'
 
 /**
  * 命令层看到的最小 UI 接口。pi 的 `ExtensionCommandContext` / `ExtensionContext`
@@ -108,7 +111,7 @@ export function initialState(): HubState {
 
 const SUBCOMMANDS: readonly string[] = [
   'status', 'sign', 'use', 'sync', 'add', 'rm', 'failover', 'auto',
-  'refresh', 'logout', 'mask', 'doctor',
+  'refresh', 'logout', 'mask', 'doctor', 'key',
 ]
 
 // ---------------------------------------------------------------------------
@@ -366,7 +369,10 @@ async function useAccount(ctx: HubContext, args: string, state: HubState): Promi
 
   const result = await activateAccount(account, ctx.raw)
   // 人为切换优先于自动判断：顺手清掉这个号的故障状态
-  if (result.ok) clearFault(account)
+  if (result.ok) {
+    clearFault(account)
+    refreshPiAuthSnapshot(ctx.raw, [providerId])
+  }
   const verified = result.ok && verifyActive(account)
   ctx.ui.notify(
     result.ok
@@ -505,6 +511,61 @@ async function showFailover(ctx: HubContext, args: string, state: HubState): Pro
 }
 
 // ---------------------------------------------------------------------------
+// auth.json 准入（issue #2 第二问：/wb add 只入库，pi 1.7+ 只列有凭据的 provider）
+// ---------------------------------------------------------------------------
+
+/** `auth.json` 里某个 provider 槽位是否算「有凭据」（与 pi 的 checkAuth 口径一致）。 */
+function authSlotState(providerId: string): 'ready' | 'missing' | 'invalid' {
+  const slot = readJsonObject(join(piAgentDir(), 'auth.json'))[providerId]
+  if (slot === undefined) return 'missing'
+  if (typeof slot !== 'object' || slot === null || Array.isArray(slot)) return 'invalid'
+  const raw = slot as Record<string, unknown>
+  const type = raw['type']
+  const usable = type === 'oauth'
+    ? typeof raw['access'] === 'string' && raw['access'] !== ''
+    : type === 'api_key'
+      ? typeof raw['key'] === 'string' && raw['key'] !== ''
+      : false
+  return usable ? 'ready' : 'invalid'
+}
+
+/**
+ * 尽力让 pi 的模型快照立刻反映磁盘上的 auth.json 变化（切号 / 登出后）。
+ * 旧版 pi 可能没有这个入口 —— 那就算了，`/model` 打开时 pi 自己会刷新。
+ */
+function refreshPiAuthSnapshot(raw: unknown, providerIds: readonly string[]): void {
+  try {
+    const registry = (raw as { modelRegistry?: { refresh?: (options?: unknown) => Promise<unknown> } } | null | undefined)?.modelRegistry
+    if (registry === undefined || typeof registry.refresh !== 'function') return
+    void Promise.resolve(registry.refresh({ providers: [...providerIds], allowNetwork: false })).catch(() => {})
+  } catch {
+    // 纯尽力而为，不影响凭据本身已经写好
+  }
+}
+
+/** 添加成功后的提示：没激活时明确告诉人还要 `/wb use`（issue #2）。 */
+function addedMessage(
+  state: HubState,
+  credential: Pick<Account, 'uid' | 'domain'>,
+  prefix: string,
+  id: string,
+): string {
+  const label = display(state).scrub(accountLabelOf(credential))
+  const providerId = providerIdFor(credential)
+  const slot = authSlotState(providerId)
+  const uid = activeUidFor(providerId)
+  const active = slot === 'ready' && uid !== undefined && uid === credential.uid
+  if (active) {
+    return `${prefix}${label}（${id}）\n  已激活为 ${providerId} 的当前账号，/model 里即可选到它的模型。`
+  }
+  const slotNote = slot === 'ready'
+    ? `${providerId} 槽位现在是另一个号`
+    : `${providerId} 还没有 auth.json 凭据槽位`
+  return `${prefix}${label}（${id}）\n  要用它的模型请执行 /wb use ${id} —— pi 1.7+ 只列出在 auth.json 里有凭据的 provider`
+    + `（/wb add 只入库，${slotNote}）。`
+}
+
+// ---------------------------------------------------------------------------
 // add / rm
 // ---------------------------------------------------------------------------
 
@@ -519,7 +580,7 @@ async function addFromPaste(ctx: HubContext, state: HubState, pasted: string): P
     }
     try {
       const id = saveBookAccount(credential)
-      ctx.ui.notify(`已添加 ${display(state).scrub(accountLabelOf(credential))}（${id}）`, 'info')
+      ctx.ui.notify(addedMessage(state, credential, '已添加 ', id), 'info')
     } catch (error) {
       ctx.ui.notify(`保存失败，账号没有加上：${error instanceof Error ? error.message : String(error)}`, 'error')
     }
@@ -535,14 +596,15 @@ async function addFromPaste(ctx: HubContext, state: HubState, pasted: string): P
   const domain = await ctx.ui.input('登录域（www.codebuddy.cn / www.workbuddy.ai）', 'www.codebuddy.cn')
   if (domain === undefined) return
   try {
-    const id = saveBookAccount({
+    const credential = {
       accessToken: pasted,
       refreshToken: '',
       expiresAtMs: 0,
       domain: domain.trim(),
       uid: uid.trim(),
-    })
-    ctx.ui.notify(`已添加（${id}）。无 refreshToken，过期后需重新添加。`, 'info')
+    }
+    const id = saveBookAccount(credential)
+    ctx.ui.notify(`${addedMessage(state, credential, '已添加 ', id)}\n  无 refreshToken，过期后需重新添加。`, 'info')
   } catch (error) {
     ctx.ui.notify(`保存失败，账号没有加上：${error instanceof Error ? error.message : String(error)}`, 'error')
   }
@@ -569,7 +631,7 @@ async function addAccount(ctx: HubContext, args: string, state: HubState): Promi
       return
     }
     const id = saveBookAccount(desktop.account)
-    ctx.ui.notify(`已导入 ${display(state, [desktop.account]).name(desktop.account)}（${id}）`, 'info')
+    ctx.ui.notify(addedMessage(state, desktop.account, '已导入 ', id), 'info')
     return
   }
 
@@ -655,6 +717,25 @@ async function showDoctor(ctx: HubContext, state: HubState): Promise<void> {
   }
   lines.push(`桌面端 at-rest 密钥：${describeAtRestKey()}`)
   lines.push('')
+  lines.push('provider 准入（pi 1.7+ 只列出 auth.json 里有凭据的 provider）：')
+  for (const region of ['cn', 'global'] as const) {
+    const providerId = PROVIDER_IDS[region]
+    const state_ = authSlotState(providerId)
+    const hasAccount = accounts.some(account => providerIdFor(account) === providerId)
+    const regionName = region === 'global' ? '国际版' : '国内版'
+    if (state_ === 'ready') {
+      lines.push(`  ✓ ${providerId}：auth.json 已有凭据槽位（uid ${activeUidFor(providerId) ?? '(未知)'}），模型会列出`)
+    } else if (hasAccount) {
+      lines.push(`  ⚠ ${providerId}：auth.json 没有可用凭据槽位 —— pi 1.7+ 不会列出该 provider 的模型，`
+        + `但账号簿里有${regionName}账号；执行 /wb use <昵称> 激活`)
+    } else {
+      lines.push(`  · ${providerId}：无凭据（还没有${regionName}账号）。pi 不会列出它的模型；`
+        + `/login ${providerId} 登录，或 /wb add 入库后再 /wb use`)
+    }
+  }
+  lines.push('')
+  lines.push(...describeAtRestKeyDiagnostics().map(line => `  ${line}`))
+  lines.push('')
 
   if (accounts.length === 0) {
     lines.push('账号：0 个')
@@ -675,8 +756,9 @@ async function showDoctor(ctx: HubContext, state: HubState): Promise<void> {
     lines.push(totalCreditText(accounts, lookups))
   }
 
-  if (desktop.account !== undefined) {
-    lines.push('', `桌面端：${ui.name(desktop.account)}（${expiryText(desktop.account)}）`)
+  const desktopAccounts = desktop.accounts ?? []
+  if (desktopAccounts.length > 0) {
+    lines.push('', ...desktopAccounts.map(account => `桌面端：${ui.name(account)}（${expiryText(account)}）`))
   } else if (desktop.reason !== undefined) {
     lines.push('', `桌面端：${desktop.reason}`)
   }
@@ -693,7 +775,18 @@ async function refreshCatalog(ctx: HubContext): Promise<void> {
 }
 
 async function logout(ctx: HubContext, args: string): Promise<void> {
-  ctx.ui.notify(`已清除 ${clearLocalCredentials(args)} 的本地凭据（不影响桌面端登录）`, 'info')
+  const cleared = clearLocalCredentials(args)
+  refreshPiAuthSnapshot(ctx.raw, cleared.split(',').map(id => id.trim()))
+  ctx.ui.notify(`已清除 ${cleared} 的本地凭据（不影响桌面端登录）。\n`
+    + '对应 provider 的 auth.json 槽位已删除：pi 1.7+ 不会再列出它的模型（这是预期行为，重新 /wb use 或 /login 后会恢复）。', 'info')
+}
+
+// ---------------------------------------------------------------------------
+// key：at-rest 密钥诊断
+// ---------------------------------------------------------------------------
+
+async function showKey(ctx: HubContext): Promise<void> {
+  ctx.ui.notify(['WorkBuddy at-rest 密钥诊断', '', ...describeAtRestKeyDiagnostics().map(line => `  ${line}`)].join('\n'), 'info')
 }
 
 // ---------------------------------------------------------------------------
@@ -707,8 +800,11 @@ async function showSync(ctx: HubContext, state: HubState): Promise<void> {
   const bySource = new Map<string, number>()
   for (const account of accounts) bySource.set(account.source, (bySource.get(account.source) ?? 0) + 1)
   for (const [source, count] of bySource) lines.push(`  ${sourceLabel(source)}：${count}`)
-  if (desktop.account !== undefined) {
-    lines.push(`  桌面端：${display(state, [desktop.account]).name(desktop.account)}`)
+  const desktopAccounts = desktop.accounts ?? []
+  if (desktopAccounts.length > 0) {
+    for (const account of desktopAccounts) {
+      lines.push(`  桌面端：${display(state, [account]).name(account)}（${account.region === 'global' ? '国际版' : '国内版'}）`)
+    }
   } else if (desktop.reason !== undefined) {
     lines.push(`  桌面端：${desktop.reason}`)
   }
@@ -794,6 +890,7 @@ export async function dispatch(ctx: HubContext, args: string, state: HubState, s
     case 'mask': return setMask(ctx, remainder, state)
     case 'refresh': return refreshCatalog(ctx)
     case 'logout': return logout(ctx, remainder)
+    case 'key': return showKey(ctx)
     case 'auto': return setAutoSign(ctx, remainder, state, scheduleSign)
     case 'failover': {
       const value = remainder.trim().toLowerCase()
