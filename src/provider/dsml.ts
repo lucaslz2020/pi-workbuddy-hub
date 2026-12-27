@@ -59,8 +59,6 @@ const CANONICAL_TAG_NAMES: ReadonlyMap<string, string> = new Map([
 /** Canonical names accepted ONLY in a marker form. */
 const MARKER_ONLY_TAG_NAMES: ReadonlySet<string> = new Set(['tool-calls', 'toolcalls'])
 
-const FENCE_MARKERS: readonly string[] = ['```', '~~~']
-
 export interface RecoveredToolCall {
   id: string
   name: string
@@ -90,41 +88,109 @@ interface IgnoredSpan {
   open: boolean
 }
 
+/**
+ * If the line starting at `lineStart` begins with a code fence marker (after
+ * optional leading spaces/tabs, so list-indented fences like `    ```bash`
+ * are recognised), return it.
+ *
+ * `closing` asks whether the rest of the line is empty — only a bare marker
+ * line may close an open fence (CommonMark). `rest` is whatever follows the
+ * markers on the same line (an info string on an opener).
+ */
+function fenceAtLineStart(
+  text: string,
+  lineStart: number,
+): { char: string; length: number; afterMarkers: number; rest: string; lineOpen: boolean } | undefined {
+  let i = lineStart
+  while (i < text.length && (text.charAt(i) === ' ' || text.charAt(i) === '\t')) i += 1
+  const char = text.charAt(i)
+  if (char !== '`' && char !== '~') return undefined
+  let j = i
+  while (j < text.length && text.charAt(j) === char) j += 1
+  const length = j - i
+  if (length < 3) return undefined
+  let lineEnd = text.indexOf('\n', j)
+  // A line that does not end with a newline yet (streaming) could still grow
+  // an info string; callers must hold it until the line is complete.
+  const lineOpen = lineEnd === -1
+  if (lineEnd === -1) lineEnd = text.length
+  const rest = text.slice(j, lineEnd)
+  // A backtick fence's info string may not contain backticks (CommonMark):
+  // otherwise ```` ```foo``` ```` on one line is an inline code span, not a fence.
+  if (char === '`' && rest.includes('`')) return undefined
+  return { char, length, afterMarkers: j, rest, lineOpen }
+}
+
+function isClosingFence(
+  line: { char: string; length: number; rest: string; lineOpen: boolean },
+  open: { char: string; length: number },
+): boolean {
+  return !line.lineOpen && line.char === open.char && line.length >= open.length && line.rest.trim() === ''
+}
+
 function ignoredSpans(text: string): IgnoredSpan[] {
   const spans: IgnoredSpan[] = []
   let i = 0
-  let fence: string | undefined
+  let fence: { char: string; length: number } | undefined
   let fenceStart = 0
 
   while (i < text.length) {
     const atLineStart = i === 0 || text.charAt(i - 1) === '\n'
 
     if (fence !== undefined) {
-      if (atLineStart && text.startsWith(fence, i)) {
-        const lineEnd = text.indexOf('\n', i)
-        const end = lineEnd === -1 ? text.length : lineEnd + 1
-        spans.push({ start: fenceStart, end, open: false })
-        fence = undefined
-        i = end
-        continue
+      if (atLineStart) {
+        const candidate = fenceAtLineStart(text, i)
+        if (candidate !== undefined && isClosingFence(candidate, fence)) {
+          let lineEnd = text.indexOf('\n', candidate.afterMarkers)
+          const end = lineEnd === -1 ? text.length : lineEnd + 1
+          spans.push({ start: fenceStart, end, open: false })
+          fence = undefined
+          i = end
+          continue
+        }
       }
       i += 1
       continue
     }
 
     if (atLineStart) {
-      const marker = FENCE_MARKERS.find(candidate => text.startsWith(candidate, i))
+      const marker = fenceAtLineStart(text, i)
+      // A fence line that has not seen its newline yet might still turn out
+      // to be an inline code span (e.g. ```` ```foo``` ````): hold from here.
+      if (marker !== undefined && marker.lineOpen) {
+        spans.push({ start: i, end: text.length, open: true })
+        break
+      }
+      if (marker === undefined) {
+        // The line may only contain spaces so far and grow a fence marker
+        // later while streaming — hold the indentation until content arrives.
+        let probe = i
+        while (probe < text.length && (text.charAt(probe) === ' ' || text.charAt(probe) === '\t')) probe += 1
+        if (probe === text.length) {
+          spans.push({ start: i, end: text.length, open: true })
+          break
+        }
+      }
       if (marker !== undefined) {
-        fence = marker
+        fence = { char: marker.char, length: marker.length }
         fenceStart = i
-        i += marker.length
+        // The opener's whole line belongs to the fence span; keep scanning
+        // its body from after the markers.
+        i = marker.afterMarkers
         continue
       }
     }
 
     if (text.charAt(i) === '`') {
+      const ticks = backtickRun(text, i)
       const end = codeSpanEnd(text, i)
       if (end === -1) {
+        if (ticks >= 3) {
+          // Three or more backticks mid-line with no matching run: not a code
+          // span. Emit literally instead of holding the rest of the reply.
+          i += ticks
+          continue
+        }
         spans.push({ start: i, end: text.length, open: true })
         break
       }
@@ -148,15 +214,21 @@ function ignoredSpans(text: string): IgnoredSpan[] {
   return spans
 }
 
-/** End of the inline code span starting at `start`, or -1 when there is none. */
-function codeSpanEnd(text: string, start: number): number {
+function backtickRun(text: string, start: number): number {
   let ticks = 0
   let i = start
   while (i < text.length && text.charAt(i) === '`') {
     ticks += 1
     i += 1
   }
-  if (ticks === 0 || ticks >= 3) return -1
+  return ticks
+}
+
+/** End of the inline code span starting at `start`, or -1 when there is none. */
+function codeSpanEnd(text: string, start: number): number {
+  const ticks = backtickRun(text, start)
+  if (ticks === 0) return -1
+  const i = start + ticks
 
   let end = i
   while (end < text.length) {
@@ -164,14 +236,9 @@ function codeSpanEnd(text: string, start: number): number {
       end += 1
       continue
     }
-    let closingTicks = 0
-    let j = end
-    while (j < text.length && text.charAt(j) === '`') {
-      closingTicks += 1
-      j += 1
-    }
-    if (closingTicks === ticks) return j
-    end = j
+    const closingTicks = backtickRun(text, end)
+    if (closingTicks === ticks) return end + closingTicks
+    end += closingTicks
   }
   return -1
 }

@@ -148,6 +148,9 @@ export const CODE_ENDED = 1003
 /** 上游把这类也当限流处理（与 429 同逻辑），规则见 failover.ts。 */
 export const CODE_RATE_LIMIT = 37
 
+/** 聊天：用量超出频率限制（上游 HTTP 429，业务码 6004；文案「使用量已超出频率限制」）。 */
+export const CODE_USAGE_RATE_LIMIT = 6004
+
 /** 聊天：积分耗尽。 */
 export const CODE_CREDITS_EXHAUSTED = 14018
 /** 聊天：会话失效。 */

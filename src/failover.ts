@@ -40,6 +40,7 @@ import {
   CODE_QUEUE_POSITION,
   CODE_RATE_LIMIT,
   CODE_SESSION_DEAD,
+  CODE_USAGE_RATE_LIMIT,
 } from './upstream.ts'
 
 export type FaultKind = 'rate-limited' | 'quota' | 'revoked' | 'upstream-busy' | 'transient'
@@ -111,9 +112,42 @@ const hasSome = (text: string, needles: readonly string[]): boolean => needles.s
 /** 关键词表：上游的措辞会变，但业务码相对稳定，所以两边都认。 */
 const REVOKED_WORDS = ['会话已失效', 'session expired', '登录已失效', 'invalid token', 'unauthorized', 'offline user session not found']
 const QUOTA_WORDS = ['积分不足', '积分已用尽', '积分用完', '额度不足', '额度用尽', '余额不足', '没有积分', 'quota exceeded', 'insufficient credit', 'out of credit', 'payment required']
-const RATE_WORDS = ['rate limit', 'too many requests', '环境存在异常', '请求过于频繁', '限流']
-const BUSY_WORDS = ['模型负载', '负载过高', 'overloaded', 'server busy', 'service unavailable']
+const RATE_WORDS = [
+  'rate limit', 'too many requests', '环境存在异常', '请求过于频繁', '限流',
+  // 上游实际文案（issue #5）：「您的使用量已超出频率限制，将在 … 重置」
+  '超出频率限制', '使用量已超出', '频率限制',
+]
+const BUSY_WORDS = ['模型负载过高', '模型负载高', '负载过高', 'overloaded', 'server busy', 'service unavailable']
 const NETWORK_WORDS = ['econnreset', 'etimedout', 'enotfound', 'fetch failed', 'network', 'socket hang up', 'connection error']
+
+/**
+ * 去掉「否定式」措辞再匹配关键词。
+ *
+ * 两类错误的解释文案里会互相提到对方，而且说的都是「不是」：
+ *   · 上游忙（14003 / 429）：「这不是账号被限流，与积分、额度无关……」
+ *   · 账号限流（soft_rate）：「……（与模型负载无关）……」
+ * 不先擦掉这些否定句，单靠关键词子串匹配会把两者判反（issue #5）。
+ */
+function scrubNegations(text: string): string {
+  return text
+    .replace(/(?:不是|并非|不属于|非)(?:账号)?(?:被)?限流/gu, '')
+    .replace(/(?:与|和)?模型负载(?:高低)?无关/gu, '')
+    .replace(/(?:与|和)积分[、,，与和]?额度[^。；;]*无关/gu, '')
+}
+
+/** 从纯文本错误里还原 HTTP 状态码（`（http 429）` / `status: 401` / `HTTP/1.1 502`）。 */
+function parseStatusFromText(text: string): number | undefined {
+  const match = /(?:^|[^a-z0-9_])(?:http(?:\/\d(?:\.\d)?)?(?:\s+status)?|status(?:\s+code)?)["']?\s*[:=]?\s*["']?(\d{3})\b/i.exec(text)
+  if (match === null) return undefined
+  const status = Number(match[1])
+  return status >= 100 && status <= 599 ? status : undefined
+}
+
+/** 从纯文本错误里还原业务码（`code=6004` / `"code":14003` / `（code 37）`）。 */
+function parseCodeFromText(text: string): number | undefined {
+  const match = /(?:^|[^a-z0-9_])(?:error[ _-]?)?code["']?\s*[:=]?\s*["']?(\d{1,6})\b/i.exec(text)
+  return match === null ? undefined : Number(match[1])
+}
 
 /**
  * 从错误文本/状态码里认出上游的意图。
@@ -123,30 +157,35 @@ const NETWORK_WORDS = ['econnreset', 'etimedout', 'enotfound', 'fetch failed', '
  * 认不出来返回 undefined —— **认不出来就不换号**。
  */
 export function classifyError(input: ErrorSignal): FaultVerdict | undefined {
-  const text = `${input.message ?? ''} ${input.bodyText ?? ''}`.toLowerCase()
-  const status = input.status ?? 0
-  const code = input.code ?? 0
+  const raw = `${input.message ?? ''} ${input.bodyText ?? ''}`.toLowerCase()
+  // 错误经 subagent / A2A 传回宿主时可能丢了结构化的 status/code，只剩一条文本；
+  // 文本里常带「（http 429）」或「code=6004」，从里面还原出来兜底（issue #5）。
+  const status = input.status ?? parseStatusFromText(raw) ?? 0
+  const code = input.code ?? parseCodeFromText(raw) ?? 0
+  const text = scrubNegations(raw)
   const revoked = (detail: string): FaultVerdict => ({ kind: 'revoked', switchAccount: true, cooldownMs: 0, detail })
   const swap = (kind: FaultKind, cooldownMs: number, detail: string): FaultVerdict =>
     ({ kind, switchAccount: true, cooldownMs, detail })
+  const busy = (): FaultVerdict =>
+    ({ kind: 'upstream-busy', switchAccount: false, cooldownMs: 0, detail: '上游模型负载高，与账号无关；退避重试（不换号）' })
+  const rateLimited = (): FaultVerdict =>
+    swap('rate-limited', RATE_LIMITED_COOLDOWN_MS, '被限流，换下一个号（10 分钟后该号自动恢复）')
+  const quota = (): FaultVerdict =>
+    swap('quota', Math.max(0, nextBeijingMidnight() - Date.now()), '积分耗尽，换下一个号（明天自动恢复）')
 
-  // --- 账号真的废了 ---
-  if (status === 401 || code === CODE_SESSION_DEAD || hasSome(text, REVOKED_WORDS)) {
-    return revoked('登录态失效，换下一个号（该号需重新登录）')
-  }
-  // --- 额度用尽（按天恢复） ---
-  if (code === CODE_CREDITS_EXHAUSTED || hasSome(text, QUOTA_WORDS)) {
-    return swap('quota', Math.max(0, nextBeijingMidnight() - Date.now()), '积分耗尽，换下一个号（明天自动恢复）')
-  }
-  // --- 限流 / 环境异常 ---
-  if (status === 429 || code === CODE_RATE_LIMIT
-    || (code >= CODE_QUEUE_POSITION && code <= CODE_QUEUE_PER_ACCOUNT) || hasSome(text, RATE_WORDS)) {
-    return swap('rate-limited', RATE_LIMITED_COOLDOWN_MS, '被限流，换下一个号（10 分钟后该号自动恢复）')
-  }
-  // --- 上游忙：换号没用，退避重试 ---
-  if (code === CODE_MODEL_BUSY || hasSome(text, BUSY_WORDS)) {
-    return { kind: 'upstream-busy', switchAccount: false, cooldownMs: 0, detail: '上游模型负载高，与账号无关；退避重试（不换号）' }
-  }
+  // --- 第一层：结构化/可从文本还原的业务码与状态码（比措辞可靠） ---
+  if (status === 401 || code === CODE_SESSION_DEAD) return revoked('登录态失效，换下一个号（该号需重新登录）')
+  if (code === CODE_CREDITS_EXHAUSTED) return quota()
+  if (code === CODE_MODEL_BUSY) return busy()
+  if (code === CODE_RATE_LIMIT || code === CODE_USAGE_RATE_LIMIT
+    || (code >= CODE_QUEUE_POSITION && code <= CODE_QUEUE_PER_ACCOUNT)) return rateLimited()
+
+  // --- 第二层：文本关键词 ---
+  if (hasSome(text, REVOKED_WORDS)) return revoked('登录态失效，换下一个号（该号需重新登录）')
+  if (hasSome(text, QUOTA_WORDS)) return quota()
+  // 上游忙必须排在 429 之前：14003 对外也是 429；否定句已在 scrubNegations 擦掉
+  if (hasSome(text, BUSY_WORDS)) return busy()
+  if (status === 429 || hasSome(text, RATE_WORDS)) return rateLimited()
   if (status >= 500) {
     return { kind: 'transient', switchAccount: false, cooldownMs: 0, detail: `上游 ${status}，退避重试（不换号）` }
   }

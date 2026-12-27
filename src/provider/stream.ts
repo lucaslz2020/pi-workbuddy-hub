@@ -167,23 +167,45 @@ export function createWorkBuddyStream(
 /**
  * 把上游 SSE 过一个 DSML 恢复缓冲：重写 `delta.content` 帧 —— 恢复出来的调用变成
  * 真正的 `delta.tool_calls` 增量，门禁没通过的标记原样保留。
+ *
+ * 收尾顺序很重要（issue #6）：被缓冲扣留的残余文本必须在 `finish_reason` 与
+ * `data: [DONE]` **之前**交出去（见 `processFrame`）；到了底层流结束时只兜底，
+ * 且不再重复发 `[DONE]`。
  */
-function transformSse(response: Response, buffer: DsmlStreamBuffer): Response {
+export function transformSse(response: Response, buffer: DsmlStreamBuffer): Response {
   const decoder = new TextDecoder()
   const reader = response.body!.getReader()
   let carry = ''
+  let doneSent = false
 
   const textStream = new ReadableStream<Uint8Array>({
     async pull(controller) {
+      const emitFrames = (frames: readonly string[]): void => {
+        for (const rewritten of frames) {
+          if (rewritten.trim() === 'data: [DONE]') {
+            if (doneSent) continue
+            doneSent = true
+          }
+          controller.enqueue(encodeFrame(rewritten))
+        }
+      }
       try {
         const { done, value } = await reader.read()
         if (done) {
+          // 底层流结束：把没配对的完整尾帧、以及缓冲里仍然扣留的文本都交出去
+          const tail = (carry + decoder.decode()).trim()
+          carry = ''
+          // 不完整的尾帧（半截 JSON）不强行发，否则下游解析会直接报错
+          if (tail === 'data: [DONE]' || isCompleteDataFrame(tail)) emitFrames(processFrame(tail, buffer))
           const flushed = buffer.flush()
           if (flushed.text !== '') {
             // 收尾的残余文本属于**最后一帧**内容；单独发一帧，免得上游半路结束时把它丢了
-            controller.enqueue(encodeFrame(contentDeltaFrame(flushed.text)))
+            emitFrames([contentDeltaFrame(flushed.text)])
           }
-          controller.enqueue(ENCODER.encode('data: [DONE]\n\n'))
+          if (!doneSent) {
+            doneSent = true
+            controller.enqueue(ENCODER.encode('data: [DONE]\n\n'))
+          }
           controller.close()
           return
         }
@@ -193,7 +215,7 @@ function transformSse(response: Response, buffer: DsmlStreamBuffer): Response {
         while ((boundary = carry.indexOf('\n\n')) !== -1) {
           const frame = carry.slice(0, boundary + 2)
           carry = carry.slice(boundary + 2)
-          for (const rewritten of processFrame(frame, buffer)) controller.enqueue(encodeFrame(rewritten))
+          emitFrames(processFrame(frame, buffer))
         }
       } catch (error) {
         controller.error(error)
@@ -218,14 +240,42 @@ function contentDeltaFrame(text: string): string {
   return `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })}\n\n`
 }
 
+/** `frame` 是不是一帧可解析的 data 帧（用于判断流末尾没带空行的尾帧要不要发）。 */
+function isCompleteDataFrame(frame: string): boolean {
+  if (!frame.startsWith('data:')) return false
+  try {
+    JSON.parse(frame.slice(5).trim())
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 这一帧是否带非空 `finish_reason`（下游看到它就会收尾）。 */
+function finishReasonOf(choice: Record<string, unknown>): string | undefined {
+  const reason = choice['finish_reason']
+  return typeof reason === 'string' && reason !== '' ? reason : undefined
+}
+
 /**
  * 重写一帧：把它 `delta.content` 里的调用捞出来，用剩下的文本替换内容，
  * 再把捞到的调用追加成原生 `delta.tool_calls` 增量。
+ *
+ * 收尾帧（`finish_reason` 非空或 `data: [DONE]`）到来时，先把 `DsmlStreamBuffer`
+ * 扣留的残余文本 flush 出来、排在该帧**之前** —— 下游看到 `finish_reason` /
+ * `[DONE]` 就停止消费内容帧，之后再补发等于丢弃（issue #6）。
  */
-function processFrame(frame: string, buffer: DsmlStreamBuffer): string[] {
+export function processFrame(frame: string, buffer: DsmlStreamBuffer): string[] {
   if (!frame.startsWith('data:')) return [frame]
   const payload = frame.slice(5).trim()
-  if (payload === '' || payload === '[DONE]') return [frame]
+  if (payload === '') return [frame]
+  if (payload === '[DONE]') {
+    const flushed = buffer.flush()
+    const out: string[] = []
+    if (flushed.text !== '') out.push(contentDeltaFrame(flushed.text))
+    out.push('data: [DONE]\n\n')
+    return out
+  }
   let parsed: unknown
   try {
     parsed = JSON.parse(payload)
@@ -237,24 +287,40 @@ function processFrame(frame: string, buffer: DsmlStreamBuffer): string[] {
   const choices = chunk['choices']
   if (!Array.isArray(choices) || choices.length === 0) return [frame]
   const choice = choices[0] as Record<string, unknown>
+  const finishReason = finishReasonOf(choice)
   const delta = typeof choice['delta'] === 'object' && choice['delta'] !== null
     ? choice['delta'] as Record<string, unknown>
     : undefined
-  if (delta === undefined) return [frame]
+  const content = delta?.['content']
+  const hasContent = typeof content === 'string' && content !== ''
 
-  // 推理内容原样透传；没有 content 就没有缓冲要看的东西
-  const content = delta['content']
-  if (typeof content !== 'string' || content === '') return [frame]
+  if (!hasContent) {
+    // 没有可缓冲的内容：但收尾帧仍要把残余文本先交出去
+    if (finishReason === undefined) return [frame]
+    const flushed = buffer.flush()
+    if (flushed.text === '') return [frame]
+    return [contentDeltaFrame(flushed.text), frame]
+  }
 
-  const outcome = buffer.add(content)
-  delta['content'] = outcome.text
+  const outcome = buffer.add(content as string)
+  delta!['content'] = outcome.text
   if (outcome.calls !== undefined && outcome.calls.length > 0) {
-    delta['tool_calls'] = outcome.calls.map((call, index) => ({
+    delta!['tool_calls'] = outcome.calls.map((call, index) => ({
       index,
       id: call.id,
       type: 'function',
       function: { name: call.name, arguments: call.arguments },
     }))
   }
-  return [`data: ${JSON.stringify(chunk)}\n\n`]
+  if (finishReason === undefined) return [`data: ${JSON.stringify(chunk)}\n\n`]
+
+  // 收尾帧本身带了文本：把它与 flush 出的残余合并成一帧，排在收尾帧之前，
+  // 保证顺序（先放行的前缀 → 后 flush 的尾巴）且下游在 finish_reason 前收全。
+  const flushed = buffer.flush()
+  const combined = outcome.text + flushed.text
+  delta!['content'] = ''
+  const out: string[] = []
+  if (combined !== '') out.push(contentDeltaFrame(combined))
+  out.push(`data: ${JSON.stringify(chunk)}\n\n`)
+  return out
 }

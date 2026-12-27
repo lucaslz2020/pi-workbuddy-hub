@@ -1,5 +1,27 @@
 # Changelog
 
+## [Unreleased]
+
+### 修复
+
+- **自动换号未识别「使用量已超出频率限制」的 429 文案**（[#5](https://github.com/lucaslz2020/pi-workbuddy-hub/issues/5)）：
+  - `RATE_WORDS` 补上上游实际文案的关键词（`超出频率限制` / `使用量已超出` / `频率限制`），并新增业务码
+    `CODE_USAGE_RATE_LIMIT = 6004`；
+  - 错误经 subagent / A2A 传回宿主只剩纯文本时，`classifyError()` 会从 `（http 429）` / `code=6004` /
+    `"code":…` 里还原 HTTP 状态码与业务码兜底；
+  - 修正关键词互相误判：上游忙（14003，对外也是 429）的解释文案写着「这不是账号被限流」，以前会被
+    「限流」子串判成账号限流；反过来 `failureMessage` 给账号限流的解释里有「（与模型负载无关）」，
+    又会被误判成上游忙。现在先擦掉否定式措辞，且结构化业务码优先于文本关键词。
+- **缩进代码围栏导致后续正文被 `DsmlStreamBuffer` 截断并丢弃**（[#6](https://github.com/lucaslz2020/pi-workbuddy-hub/issues/6)）：
+  - `dsml.ts` 的 `ignoredSpans()` 改为允许围栏前有前导空白（含列表项里的 `    ```bash` 缩进代码块），
+    开围栏整行归入忽略区，闭围栏要求同字符、长度不短于开围栏且该行只有标记（CommonMark 口径）；
+  - 行内代码 span 仅在遇到**同数量**反引号时闭合，3 个及以上反引号出现在行中且没有配对时按普通文本放行，
+    不再把其后的整段回复标记成「永不闭合」扣留到 `flush()`；
+  - `stream.ts` 的 `processFrame()` 在遇到 `finish_reason` 非空或 `data: [DONE]` 时**先** `flush()` 缓冲、
+    把残余文本帧排在收尾帧之前；收尾帧自身带 content 时与缓冲尾文本按顺序合并成一帧；
+    底层流结束时只兜底剩余尾帧/文本，且 `data: [DONE]` 不会重复发送。
+- 新增回归测试 `test/issues-5-6.test.mjs`、`test/issues-5-hook.test.mjs`（14 个用例）。
+
 ## [0.1.6] — 2026-12-15
 
 ### 修复
