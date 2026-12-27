@@ -122,17 +122,19 @@ export function createWorkBuddyStream(
             const result = await upstream.chatStream(credential, prepared, init?.signal ?? options?.signal)
             if (!result.ok) {
               const kind: UpstreamErrorKind = result.kind ?? 'server'
-              const error = new Error(failureMessage(kind, result.status, result.message ?? '')) as Error & {
-                status?: number
-                headers?: Headers
-              }
-              error.status = KIND_STATUS[kind]
-              const responseHeaders = new Headers()
+              // 不能 `throw new Error(...)`：openai SDK 会把 fetch 抛出的非 APIError 一律包成
+              // APIConnectionError("Connection error.")，HTTP 状态和真正的失败文本全丢失，
+              // 宿主只看到「Connection error.」→ 既认不出限流也不会自动换号（issue #5 续）。
+              // 返回一个带状态码与解释文本的 Response，让 SDK 走正常的 HTTP 错误分支：
+              // 429/401/402/… 状态保留，errorMessage 里带着 `code=6004` 和上游文案。
+              const responseHeaders = new Headers({ 'content-type': 'text/plain; charset=utf-8' })
               // 排队对宿主来说也是 429，但重试一个排在第几千位的请求只是白花请求：
               // 明确告诉所有会重试的客户端「别重试」。
               if (kind === 'model_queue') responseHeaders.set('x-should-retry', 'false')
-              error.headers = responseHeaders
-              throw error
+              return new Response(failureMessage(kind, result.status, result.message ?? ''), {
+                status: KIND_STATUS[kind],
+                headers: responseHeaders,
+              })
             }
             // 后处理 SSE：在内层 api 解析帧之前，把写进 delta.content 的 DSML 调用捞出来
             if (buffer === undefined || result.response === undefined) {

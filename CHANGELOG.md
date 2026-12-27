@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **上游 429 失败被包成「Connection error.」，自动换号仍不触发**（[#5](https://github.com/lucaslz2020/pi-workbuddy-hub/issues/5) 续）：
+  `src/provider/stream.ts` 的 fetch 包装在上游非 2xx 时 `throw new Error(failureMessage(...))`，openai SDK 会把
+  fetch 抛出的非 `APIError` 一律重新包成 `APIConnectionError("Connection error.")`，HTTP 状态码与真正的失败文本
+  （`（http 429）` / `code=6004` / 「使用量已超出频率限制」）全部丢失 —— 宿主只看到 `Connection error.`，
+  于是不记 `failover.json`、不弹 🔀、不换号。现在改为**返回**一个带原状态码（`KIND_STATUS[kind]`）与
+  `failureMessage(...)` 解释文本的 `Response`，让 SDK 走正常 HTTP 错误分支，`errorMessage` 保留
+  `429 workbuddy 上游失败（http 429）：…`，`classifyError()` 可稳定判为限流并自动换号。
+  新增回归测试 `test/issues-5-connection.test.mjs`（3 例）。
+
 ## [0.1.7] — 2026-12-27
 
 ### 修复
