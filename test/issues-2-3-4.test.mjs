@@ -14,6 +14,7 @@ import { test } from 'node:test'
 
 const ENV_KEYS = [
   'WORKBUDDY_AUTH_FILE', 'WORKBUDDY_PLUGIN_AUTH_FILE', 'WORKBUDDY_PLUGIN_DATA_DIR',
+  'WORKBUDDY_CONFIG_DIR',
   'WORKBUDDY_APP_EXECUTABLE', 'WORKBUDDY_AT_REST_KEY', 'PI_CODING_AGENT_DIR',
   'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'LOCALAPPDATA', 'APPDATA',
   'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
@@ -58,28 +59,84 @@ async function withPlatform(platform, fn) {
 // issue #3 / #4：桌面端凭据候选路径
 // ---------------------------------------------------------------------------
 
-test('#3 Linux 凭据候选同时包含 XDG_CONFIG_HOME 与 XDG_DATA_HOME（两个文件名）', async () => {
+test('#3 Linux 凭据候选：现行 ~/.workbuddy/auth 排最前，其后是 XDG_CONFIG_HOME 与 XDG_DATA_HOME（两个文件名）', async () => {
   const { home } = sandbox()
   const { desktopAuthCandidates, defaultDesktopAuthDirs } = await import('../src/desktop.ts')
+  const currentAuthDir = join(home, '.workbuddy', 'auth')
   const dirs = defaultDesktopAuthDirs('linux', home, {})
   assert.deepEqual(dirs, [
+    currentAuthDir,
     join(home, '.config', 'CodeBuddyExtension', 'Data', 'Public', 'auth'),
     join(home, '.local', 'share', 'CodeBuddyExtension', 'Data', 'Public', 'auth'),
   ])
   const candidates = desktopAuthCandidates('linux', home, {})
   assert.ok(candidates.includes(join(home, '.local', 'share', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info')))
   assert.ok(candidates.includes(join(home, '.config', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop-ai.info')))
-  assert.equal(candidates.length, 4)
+  assert.ok(candidates.includes(join(currentAuthDir, 'workbuddy-desktop.info')))
+  assert.ok(candidates.includes(join(currentAuthDir, 'workbuddy-desktop-ai.info')))
+  assert.equal(candidates.length, 6)
+  assert.equal(candidates[0], join(currentAuthDir, 'workbuddy-desktop.info'), '现行路径必须排第一（新登录态优先于旧目录快照）')
+  assert.equal(candidates[1], join(currentAuthDir, 'workbuddy-desktop-ai.info'))
 
   const custom = desktopAuthCandidates('linux', home, {
     XDG_CONFIG_HOME: '/custom/config',
     XDG_DATA_HOME: '/custom/data',
   })
   assert.deepEqual(custom, [
+    join(currentAuthDir, 'workbuddy-desktop.info'),
+    join(currentAuthDir, 'workbuddy-desktop-ai.info'),
     join('/custom/config', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info'),
     join('/custom/config', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop-ai.info'),
     join('/custom/data', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info'),
     join('/custom/data', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop-ai.info'),
+  ])
+})
+
+test('5.13.1 迁移后的现行目录：~/.workbuddy/auth 的 live 文件被账号层与 provider 同时读到（旧目录过期快照不抢）', async () => {
+  const { home } = sandbox()
+  const atRest = await import('../src/at-rest.ts')
+  atRest.resetAtRestKeyCache()
+  // 旧目录（迁移前遗留）：另一个号的过期快照
+  const legacyDir = join(home, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth')
+  mkdirSync(legacyDir, { recursive: true })
+  writeFileSync(join(legacyDir, 'workbuddy-desktop.info'), JSON.stringify(docOf('u-legacy', 'www.workbuddy.cn', 'legacy-ghost')))
+  // 现行目录：迁移后桌面端真正在写的文件
+  const currentDir = join(home, '.workbuddy', 'auth')
+  mkdirSync(currentDir, { recursive: true })
+  writeFileSync(join(currentDir, 'workbuddy-desktop.info'), JSON.stringify(docOf('u-current', 'www.workbuddy.cn', 'lucas177')))
+  writeFileSync(join(currentDir, 'workbuddy-desktop.info.migrated'), '{"version":1,"result":"copied"}')
+
+  const accountsPkg = await import('../src/accounts.ts')
+  await accountsPkg.prepareAccounts()
+  const desktop = accountsPkg.readDesktopAccount()
+  assert.equal(desktop.account?.uid, 'u-current', '第一个可读的桌面端账号必须来自现行目录')
+  assert.ok(desktop.account?.filePath.includes(join('.workbuddy', 'auth')))
+  const legacy = desktop.accounts?.find(a => a.uid === 'u-legacy')
+  assert.ok(legacy, '旧目录文件仍被读出（兼容未清理的残留）')
+  assert.equal(desktop.accounts?.length, 2)
+
+  const { readDesktopCredential } = await import('../src/provider/auth.ts')
+  assert.equal(readDesktopCredential('cn').credential?.uid, 'u-current')
+})
+
+test('5.13.1 WORKBUDDY_CONFIG_DIR 覆盖 config 目录（~/.workbuddy 的自定义位置）', async () => {
+  const { home } = sandbox()
+  const { desktopAuthCandidates, defaultDesktopAuthDirs } = await import('../src/desktop.ts')
+  const custom = desktopAuthCandidates('darwin', home, { WORKBUDDY_CONFIG_DIR: '/custom/wb' })
+  assert.equal(custom[0], join('/custom/wb', 'auth', 'workbuddy-desktop.info'))
+  assert.ok(custom.includes(join(home, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info')))
+  assert.equal(defaultDesktopAuthDirs('darwin', home, { WORKBUDDY_CONFIG_DIR: '/custom/wb' })[0], join('/custom/wb', 'auth'))
+})
+
+test('macOS 凭据候选：~/.workbuddy/auth 在 ~/Library/Application Support/CodeBuddyExtension 之前', async () => {
+  const { home } = sandbox()
+  const { desktopAuthCandidates } = await import('../src/desktop.ts')
+  const candidates = desktopAuthCandidates('darwin', home, {})
+  assert.deepEqual(candidates, [
+    join(home, '.workbuddy', 'auth', 'workbuddy-desktop.info'),
+    join(home, '.workbuddy', 'auth', 'workbuddy-desktop-ai.info'),
+    join(home, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info'),
+    join(home, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop-ai.info'),
   ])
 })
 
@@ -89,14 +146,16 @@ test('#4 WORKBUDDY_AUTH_FILE 仍然最高优先级（单文件覆盖）', async 
   assert.deepEqual(desktopAuthCandidates('linux', home, { WORKBUDDY_AUTH_FILE: '/tmp/one.info', XDG_DATA_HOME: '/x' }), ['/tmp/one.info'])
 })
 
-test('#4 Windows 同时探测 LOCALAPPDATA / APPDATA 与国内、国际两个文件名', async () => {
+test('#4 Windows：现行 %USERPROFILE%\\.workbuddy\\auth 最前，再探测 LOCALAPPDATA / APPDATA 与国内、国际两个文件名', async () => {
   const { home } = sandbox()
   const { desktopAuthCandidates } = await import('../src/desktop.ts')
   const candidates = desktopAuthCandidates('win32', home, { LOCALAPPDATA: '/L', APPDATA: '/R' })
-  assert.equal(candidates.length, 4)
-  assert.ok(candidates[0].endsWith(join('CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info')))
-  assert.ok(candidates[1].endsWith(join('CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop-ai.info')))
-  assert.ok(candidates[2].startsWith('/R'))
+  assert.equal(candidates.length, 6)
+  assert.equal(candidates[0], join(home, '.workbuddy', 'auth', 'workbuddy-desktop.info'))
+  assert.equal(candidates[1], join(home, '.workbuddy', 'auth', 'workbuddy-desktop-ai.info'))
+  assert.ok(candidates[2].endsWith(join('CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info')))
+  assert.ok(candidates[3].endsWith(join('CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop-ai.info')))
+  assert.ok(candidates[4].startsWith('/R'))
 })
 
 test('#3+#4 Linux 下 ~/.local/share 的国内版文件 + 国际版 -ai 文件都被读出且区域正确', async () => {

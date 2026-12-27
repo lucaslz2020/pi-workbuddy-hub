@@ -384,8 +384,14 @@ export function findAccounts(accounts: readonly Account[], target: string): Acco
     a.id === wanted || a.uid === wanted || (a.uin ?? '') === wanted || a.label.includes(wanted))
 }
 
-/** 来源优先级：账号簿（用户显式录入/刷新过，最新）> vault > 桌面端镜像。 */
-const SOURCE_RANK: Record<AccountSource, number> = { book: 2, vault: 1, desktop: 0 }
+/**
+ * 来源优先级：账号簿（用户显式录入/刷新过，最新）> 桌面端 live 文件 > vault。
+ *
+ * 桌面端 live 文件必须压过 vault：桌面端每次登录/续期都会改写它，而 vault 只是
+ * 登录那一刻的快照（刷新失败、或桌面端登出后令牌被吊销，vault 里那份就成死 token）。
+ * 同一个号两边都有记录时，取桌面端那条才是用户此刻真实在用的登录态。
+ */
+const SOURCE_RANK: Record<AccountSource, number> = { book: 2, desktop: 1, vault: 0 }
 
 /**
  * 同一个人只留一条：`uid` 相同就是同一个号。
@@ -443,7 +449,7 @@ function preferredOver(candidate: Account, incumbent: Account): boolean {
 /**
  * 全部账号，按 `id` 去重，再按 `uid` 合并同一个号的重复记录。
  *
- * 优先级：账号簿 > vault > 桌面端镜像（桌面端排最后，因为它是只读镜像，token 可能更旧）。
+ * 优先级：账号簿 > 桌面端 live 文件 > vault（桌面端写的是当前登录态，vault 只是快照）。
  */
 export function listAccounts(): Account[] {
   const key = cachedAtRestKey()
@@ -456,7 +462,10 @@ export function listAccounts(): Account[] {
   }
   const desktop = readDesktopAccount(key).accounts ?? []
   for (const account of desktop) {
-    if (!byId.has(account.id)) byId.set(account.id, account)
+    const existing = byId.get(account.id)
+    // 桌面端 live 文件压过 vault：同一个 id 在 vault 里可能还是登录那一刻的
+    // 旧 token（已被吊销），桌面端在用的那份才是真的。账号簿（book）仍最优先。
+    if (existing === undefined || existing.source === 'vault') byId.set(account.id, account)
   }
   return mergeSameAccount([...byId.values()]).sort((a, b) => a.label.localeCompare(b.label, 'zh-Hans-CN'))
 }

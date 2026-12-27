@@ -185,11 +185,14 @@ PI_WORKBUDDY_DEBUG=1 pi
 
 桌面端 live 文件的位置（账号层与 provider 共用 `src/desktop.ts` 里的同一套候选规则）：
 
-| 系统 | 目录（每个目录下两个文件名都查） | 文件名 |
+| 系统 | 目录（每个目录下两个文件名都查，按顺序探测） | 文件名 |
 |---|---|---|
-| macOS | `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/` | `workbuddy-desktop.info`（国内版）、`workbuddy-desktop-ai.info`（国际版 WorkBuddy AI） |
-| Windows | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\`、`%APPDATA%\…\auth\`（默认 `~/AppData/Local`、`~/AppData/Roaming`） | 同上 |
-| Linux | `$XDG_CONFIG_HOME/CodeBuddyExtension/Data/Public/auth/`（默认 `~/.config/…`）**和** `$XDG_DATA_HOME/CodeBuddyExtension/Data/Public/auth/`（默认 `~/.local/share/…`，Arch 系统包放这里） | 同上 |
+| 全平台（现行） | `$WORKBUDDY_CONFIG_DIR/auth/`（未设时默认 `~/.workbuddy/auth/`） | `workbuddy-desktop.info`（国内版）、`workbuddy-desktop-ai.info`（国际版 WorkBuddy AI） |
+| macOS（旧） | `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/` | 同上 |
+| Windows（旧） | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\`、`%APPDATA%\…\auth\`（默认 `~/AppData/Local`、`~/AppData/Roaming`） | 同上 |
+| Linux（旧） | `$XDG_CONFIG_HOME/CodeBuddyExtension/Data/Public/auth/`（默认 `~/.config/…`）**和** `$XDG_DATA_HOME/CodeBuddyExtension/Data/Public/auth/`（默认 `~/.local/share/…`，Arch 系统包放这里） | 同上 |
+
+> WorkBuddy 5.13.1 起桌面端把 live 登录态迁到 `~/.workbuddy/auth/`，旧目录只是迁移前留下的过期快照。探测顺序是**现行目录优先**，同一账号在两边同时存在时也以桌面端 live 文件为准（压过 vault 里的旧快照）。
 
 - 两个文件名可以同时存在（国内版 + 国际版客户端都登录了）：`/wb` 会把两个都列出来，区域由凭据里的 `domain` 判定（`www.workbuddy.ai` / `*.codebuddy.ai` → 国际版），不靠文件名猜。
 - `WORKBUDDY_AUTH_FILE` 仍然优先级最高：设置了就**只**读它指向的那一个文件（兼容旧的单文件覆盖用法；双客户端同时用就不要设它）。

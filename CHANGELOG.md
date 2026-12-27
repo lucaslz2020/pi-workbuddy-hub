@@ -4,6 +4,15 @@
 
 ### 修复
 
+- **桌面端 5.13.1 迁移后的登录态读不到，签到/聊天仍用 vault 里的旧 token 报 401**：
+  WorkBuddy 5.13.1（2026-12-14）把桌面端 live auth 迁到 `~/.workbuddy/auth/`，旧目录
+  `<CodeBuddyExtension>/Data/Public/auth/` 从此不再更新。插件两处都还只扫旧目录：
+  - `src/desktop.ts` 的 `defaultDesktopAuthDirs()` 新增现行目录 `$WORKBUDDY_CONFIG_DIR/auth`
+    （默认 `~/.workbuddy/auth`），排在所有 `CodeBuddyExtension` 旧目录之前；Windows / Linux / macOS 一致，
+    `WORKBUDDY_AUTH_FILE` 仍最高优先级；
+  - `src/accounts.ts` 的来源优先级改为「账号簿 > 桌面端 live 文件 > vault」，`listAccounts()` 允许桌面端
+    同 id 记录覆盖 vault 旧快照 —— 否则同一个号合并后仍会拿着 vault 里那份已被吊销的 token 去签到；
+  - 回归测试覆盖 macOS / Linux / Windows 候选顺序、`WORKBUDDY_CONFIG_DIR` 覆盖、以及「旧目录幽灵快照不抢现行文件」。
 - **自动换号未识别「使用量已超出频率限制」的 429 文案**（[#5](https://github.com/lucaslz2020/pi-workbuddy-hub/issues/5)）：
   - `RATE_WORDS` 补上上游实际文案的关键词（`超出频率限制` / `使用量已超出` / `频率限制`），并新增业务码
     `CODE_USAGE_RATE_LIMIT = 6004`；
