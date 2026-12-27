@@ -96,27 +96,30 @@ test('5.13.1 迁移后的现行目录：~/.workbuddy/auth 的 live 文件被账�
   const { home } = sandbox()
   const atRest = await import('../src/at-rest.ts')
   atRest.resetAtRestKeyCache()
-  // 旧目录（迁移前遗留）：另一个号的过期快照
-  const legacyDir = join(home, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth')
-  mkdirSync(legacyDir, { recursive: true })
-  writeFileSync(join(legacyDir, 'workbuddy-desktop.info'), JSON.stringify(docOf('u-legacy', 'www.workbuddy.cn', 'legacy-ghost')))
-  // 现行目录：迁移后桌面端真正在写的文件
-  const currentDir = join(home, '.workbuddy', 'auth')
-  mkdirSync(currentDir, { recursive: true })
-  writeFileSync(join(currentDir, 'workbuddy-desktop.info'), JSON.stringify(docOf('u-current', 'www.workbuddy.cn', 'lucas177')))
-  writeFileSync(join(currentDir, 'workbuddy-desktop.info.migrated'), '{"version":1,"result":"copied"}')
-
   const accountsPkg = await import('../src/accounts.ts')
-  await accountsPkg.prepareAccounts()
-  const desktop = accountsPkg.readDesktopAccount()
-  assert.equal(desktop.account?.uid, 'u-current', '第一个可读的桌面端账号必须来自现行目录')
-  assert.ok(desktop.account?.filePath.includes(join('.workbuddy', 'auth')))
-  const legacy = desktop.accounts?.find(a => a.uid === 'u-legacy')
-  assert.ok(legacy, '旧目录文件仍被读出（兼容未清理的残留）')
-  assert.equal(desktop.accounts?.length, 2)
 
-  const { readDesktopCredential } = await import('../src/provider/auth.ts')
-  assert.equal(readDesktopCredential('cn').credential?.uid, 'u-current')
+  // 平台对应的旧目录（迁移前遗留）：另一个号的过期快照
+  await withPlatform('darwin', async () => {
+    const legacyDir = join(home, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth')
+    mkdirSync(legacyDir, { recursive: true })
+    writeFileSync(join(legacyDir, 'workbuddy-desktop.info'), JSON.stringify(docOf('u-legacy', 'www.workbuddy.cn', 'legacy-ghost')))
+    // 现行目录：迁移后桌面端真正在写的文件
+    const currentDir = join(home, '.workbuddy', 'auth')
+    mkdirSync(currentDir, { recursive: true })
+    writeFileSync(join(currentDir, 'workbuddy-desktop.info'), JSON.stringify(docOf('u-current', 'www.workbuddy.cn', 'lucas177')))
+    writeFileSync(join(currentDir, 'workbuddy-desktop.info.migrated'), '{"version":1,"result":"copied"}')
+
+    await accountsPkg.prepareAccounts()
+    const desktop = accountsPkg.readDesktopAccount()
+    assert.equal(desktop.account?.uid, 'u-current', '第一个可读的桌面端账号必须来自现行目录')
+    assert.ok(desktop.account?.filePath.includes(join('.workbuddy', 'auth')))
+    const legacy = desktop.accounts?.find(a => a.uid === 'u-legacy')
+    assert.ok(legacy, '旧目录文件仍被读出（兼容未清理的残留）')
+    assert.equal(desktop.accounts?.length, 2)
+
+    const { readDesktopCredential } = await import('../src/provider/auth.ts')
+    assert.equal(readDesktopCredential('cn').credential?.uid, 'u-current')
+  })
 })
 
 test('5.13.1 WORKBUDDY_CONFIG_DIR 覆盖 config 目录（~/.workbuddy 的自定义位置）', async () => {
