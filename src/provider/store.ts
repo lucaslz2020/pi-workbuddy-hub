@@ -162,6 +162,10 @@ export class WorkBuddyCredentialStore {
     } catch (error) {
       this.log?.(`vault 写失败（本次登录重启后丢失）：${error instanceof Error ? error.message : String(error)}`)
     }
+    // 同步刷新副本（auth.<region>.json）：oauth.login() 返回后宿主会立刻改写 auth.json，
+    // 下一次 resolve() 的 stillCurrent() 会检测到 slotUid 变化并重跑 pickBest()；
+    // 若不更新 auth.<region>.json，pickBest() 会继续优先读取里面残留的旧 token。
+    saveOwnCredential(this.region, { ...credential, source: 'plugin' })
     this.resolved = credential
     // 登录写入的凭据同样要带上指纹，否则下一次 resolve() 会以为「磁盘变了」而重读
     this.resolvedFrom = this.fingerprintOf()

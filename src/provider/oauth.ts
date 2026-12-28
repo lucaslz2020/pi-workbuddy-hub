@@ -14,7 +14,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { CN_BILLING_BASE, GLOBAL_BASE, regionOf } from '../upstream.ts'
+import { CN_BILLING_BASE, CLIENT_UA, GLOBAL_BASE, regionOf } from '../upstream.ts'
 import { envelopeData, expiryToMs, intOf } from '../fields.ts'
 import { isPlainObject } from '../jsonfile.ts'
 import type { Region } from '../upstream.ts'
@@ -177,13 +177,31 @@ function terminalOf(session: LoginSession): WorkBuddyOAuthPollResult {
   return { done: true, error: session.error ?? '登录结束但没有结果' }
 }
 
+/** 从 JWT accessToken 的 payload 里兜底提取 uid/nickname（不校验签名，只做身份字段补全）。 */
+function jwtClaims(token: string): Record<string, unknown> {
+  const parts = token.split('.')
+  if (parts.length !== 3 || parts[1] === undefined) return {}
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
+    return isPlainObject(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
 /** token 已到手，再补一次资料（失败不影响登录成功）。 */
 async function collectAccount(
   session: LoginSession,
   accessToken: string,
   tokenData: Record<string, unknown>,
 ): Promise<WorkBuddyOAuthSuccess> {
-  const headers: Record<string, string> = { 'Authorization': `Bearer ${accessToken}`, 'Accept': 'application/json' }
+  const headers: Record<string, string> = {
+    'Authorization': `Bearer ${accessToken}`,
+    'Accept': 'application/json',
+    'User-Agent': CLIENT_UA,
+    'Origin': session.base,
+    'Referer': `${session.base}/`,
+  }
   const domain = firstString(tokenData, ['domain', 'Domain'])
   if (domain !== '') headers['X-Domain'] = domain
 
@@ -197,11 +215,20 @@ async function collectAccount(
     const document = await readJson(response)
     if (document !== undefined) profile = envelopeData(document)
   } catch {
-    // 展示信息而已
+    // 展示信息而已；下面还会从 JWT 兜底
   }
 
+  const claims = jwtClaims(accessToken)
   const expiresAt = intOf(tokenData, 'expiresAt', 'expires_at')
   const expiresIn = intOf(tokenData, 'expiresIn', 'expires_in')
+  const uid = firstString(profile, ['uid', 'Uid', 'userId', 'UserID'])
+    || firstString(claims, ['sub', 'uid', 'userId'])
+  const nickname = optionalString(profile, ['nickname', 'NickName', 'ScreenName'])
+    ?? optionalString(claims, ['nickname', 'name'])
+  const uin = optionalString(profile, ['uin', 'Uin'])
+    ?? optionalString(claims, ['uin'])
+  const enterpriseId = optionalString(profile, ['enterpriseId', 'EnterpriseId'])
+    ?? optionalString(claims, ['enterpriseId', 'enterprise_id'])
   return {
     accessToken,
     refreshToken: firstString(tokenData, ['refreshToken', 'refresh_token', 'RefreshToken']),
@@ -210,10 +237,10 @@ async function collectAccount(
       : 0,
     // token 自己的域优先：它决定哪个网关认这份凭据；profile 里的只是后备
     domain: domain !== '' ? domain : firstString(profile, ['domain', 'Domain']),
-    uid: firstString(profile, ['uid', 'Uid', 'userId', 'UserID']),
-    ...optionalField('nickname', optionalString(profile, ['nickname', 'NickName', 'ScreenName'])),
-    ...optionalField('uin', optionalString(profile, ['uin', 'Uin'])),
-    ...optionalField('enterpriseId', optionalString(profile, ['enterpriseId', 'EnterpriseId'])),
+    uid,
+    ...optionalField('nickname', nickname),
+    ...optionalField('uin', uin),
+    ...optionalField('enterpriseId', enterpriseId),
   }
 }
 

@@ -35,6 +35,8 @@ import { createWorkBuddyStream } from './stream.ts'
 import { oauthPoll, oauthStart, regionOfOAuthAccount } from './oauth.ts'
 import { CN_CHAT_BASE, GLOBAL_BASE, type Region } from '../upstream.ts'
 import { PROVIDER_IDS, PROVIDER_NAMES } from '../switch.ts'
+import { accountIdOf, hasStableIdentity, saveBookAccount } from '../accounts.ts'
+import { clearFault } from '../failover.ts'
 import { clearStoredCredentials } from './auth-io.ts'
 
 /** 两个 provider 服务的区域，顺序固定（国内在前）。 */
@@ -207,7 +209,7 @@ function providerConfig(pi: ExtensionAPI, region: Region, models: readonly WorkB
           if (credentialRegion !== region) {
             throw new Error(`该账号属于${credentialRegion === 'global' ? '国际版' : '国内版'}，请使用对应的 /login 入口`)
           }
-          storeFor(region).acceptOAuthCredential({
+          const credential = {
             accessToken: account.accessToken,
             refreshToken: account.refreshToken,
             expiresAtMs: account.expiresAtMs,
@@ -216,9 +218,22 @@ function providerConfig(pi: ExtensionAPI, region: Region, models: readonly WorkB
             ...(account.nickname === undefined ? {} : { nickname: account.nickname }),
             ...(account.uin === undefined ? {} : { uin: account.uin }),
             ...(account.enterpriseId === undefined ? {} : { enterpriseId: account.enterpriseId }),
+          }
+          storeFor(region).acceptOAuthCredential({
+            ...credential,
             source: 'oauth',
             filePath: '(oauth)',
           })
+          // 清除该账号在 failover.json 里的旧故障（比如之前的 revoked），并同步账号簿
+          if (hasStableIdentity(credential)) {
+            const id = accountIdOf(credential)
+            clearFault({ ...credential, id, region, source: 'vault', label: credential.nickname ?? id, filePath: '' })
+            try {
+              saveBookAccount(credential)
+            } catch {
+              // 账号簿同步失败不阻断登录
+            }
+          }
           // 立刻重注册，让这个区域的模型不用重启就出现
           const models = await fetchCatalog(region, true)
           pi.registerProvider(PROVIDER_IDS[region], providerConfig(pi, region, models))

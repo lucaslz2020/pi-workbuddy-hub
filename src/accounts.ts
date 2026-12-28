@@ -456,16 +456,22 @@ export function listAccounts(): Account[] {
   const byId = new Map<string, Account>()
   for (const account of [...readBookAccounts(), ...readVaultAccounts(key)]) {
     const existing = byId.get(account.id)
-    if (existing === undefined || (account.source === 'book' && existing.source === 'vault')) {
+    if (
+      existing === undefined
+      || (account.source === 'book' && existing.source === 'vault' && account.expiresAtMs >= existing.expiresAtMs)
+      || (account.source === 'vault' && existing.source === 'book' && account.expiresAtMs > existing.expiresAtMs)
+    ) {
       byId.set(account.id, account)
     }
   }
   const desktop = readDesktopAccount(key).accounts ?? []
   for (const account of desktop) {
     const existing = byId.get(account.id)
-    // 桌面端 live 文件压过 vault：同一个 id 在 vault 里可能还是登录那一刻的
-    // 旧 token（已被吊销），桌面端在用的那份才是真的。账号簿（book）仍最优先。
-    if (existing === undefined || existing.source === 'vault') byId.set(account.id, account)
+    // 桌面端 live 文件压过过期副本：同一个 id 在 vault/book 里可能还是旧 token，
+    // 只要桌面端更晚到期（或只有 vault），桌面端在用的那份才是真的。
+    if (existing === undefined || existing.source === 'vault' || account.expiresAtMs > existing.expiresAtMs) {
+      byId.set(account.id, account)
+    }
   }
   return mergeSameAccount([...byId.values()]).sort((a, b) => a.label.localeCompare(b.label, 'zh-Hans-CN'))
 }

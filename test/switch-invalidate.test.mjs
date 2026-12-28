@@ -166,3 +166,86 @@ test('同 uid 时桌面端更新的登录态优先于 auth.cn.json；不同 uid 
   const diffUidStore = new WorkBuddyCredentialStore('cn')
   assert.equal((await diffUidStore.resolve()).accessToken, 'u2-plugin-token')
 })
+
+test('oauthPoll 在 /login/account 失败时从 JWT payload 兜底提取 uid 和 nickname', async () => {
+  const payload = Buffer.from(JSON.stringify({ sub: 'u-jwt-123', nickname: 'lucas-jwt' })).toString('base64url')
+  const jwt = `eyJhbGciOiJIUzI1NiJ9.${payload}.sig`
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes('/auth/state')) {
+      return new Response(JSON.stringify({ code: 0, data: { state: 's1', authUrl: 'https://www.codebuddy.cn/login?state=s1' } }), { status: 200 })
+    }
+    if (u.includes('/auth/token')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { accessToken: jwt, refreshToken: 'r-jwt', expiresIn: 3600, domain: 'www.codebuddy.cn' },
+      }), { status: 200 })
+    }
+    return new Response('<html>401</html>', { status: 401 })
+  }
+
+  const { oauthStart, oauthPoll } = await import('../src/provider/oauth.ts')
+  const started = await oauthStart('cn')
+  assert.ok('loginId' in started)
+  const polled = await oauthPoll(started.loginId, 'cn')
+  assert.equal(polled.done, true)
+  assert.ok('account' in polled)
+  assert.equal(polled.account.uid, 'u-jwt-123')
+  assert.equal(polled.account.nickname, 'lucas-jwt')
+})
+
+test('listAccounts 在同账号下优先采用更新到期的 vault/desktop 凭据而非过期 book', async () => {
+  const box = sandbox()
+  const multiDir = join(process.env['PI_CODING_AGENT_DIR'], 'workbuddy', 'multi')
+  const vaultDir = join(process.env['PI_CODING_AGENT_DIR'], 'workbuddy', 'workbuddy-vault', 'cn')
+  mkdirSync(multiDir, { recursive: true })
+  mkdirSync(vaultDir, { recursive: true })
+
+  const { accountIdOf, listAccounts } = await import('../src/accounts.ts')
+  const id = accountIdOf({ uid: 'u1' })
+  const now = Date.now()
+  writeFileSync(join(multiDir, `${id}.json`), JSON.stringify({
+    format: 1,
+    accountId: id,
+    auth: { accessToken: 'old-book', refreshToken: 'r1', expiresAt: now + 1000, domain: 'www.workbuddy.cn' },
+    account: { uid: 'u1', nickname: 'lucas186' },
+  }))
+  writeFileSync(join(vaultDir, `${id}.json`), JSON.stringify({
+    format: 1,
+    accountId: id,
+    auth: { accessToken: 'new-vault', refreshToken: 'r2', expiresAt: now + 86_400_000, domain: 'www.workbuddy.cn' },
+    account: { uid: 'u1', nickname: 'lucas186' },
+  }))
+
+  const accounts = listAccounts()
+  assert.equal(accounts.length, 1)
+  assert.equal(accounts[0].accessToken, 'new-vault')
+  void box
+})
+
+test('acceptOAuthCredential 同步写 auth.<region>.json，宿主改写 auth.json 后不会退回旧 token', async () => {
+  const box = sandbox()
+  writeFileSync(box.copyPath, JSON.stringify(documentOf('old-u', 'old-token')))
+  writeFileSync(box.authPath, JSON.stringify({
+    workbuddy: { type: 'oauth', access: 'old-token', refresh: 'r-old', expires: Date.now() + 86_400_000, domain: 'www.codebuddy.cn', uid: 'old-u' },
+  }))
+
+  const { WorkBuddyCredentialStore } = await import('../src/provider/store.ts')
+  const store = new WorkBuddyCredentialStore('cn')
+  store.acceptOAuthCredential({
+    accessToken: 'fresh-oauth-token',
+    refreshToken: 'r-new',
+    expiresAtMs: Date.now() + 86_400_000,
+    domain: 'www.codebuddy.cn',
+    uid: 'new-u',
+    source: 'oauth',
+    filePath: '(oauth)',
+  })
+
+  // 模拟宿主在 oauth.login() 返回后把新 uid 写入 auth.json
+  writeFileSync(box.authPath, JSON.stringify({
+    workbuddy: { type: 'oauth', access: 'fresh-oauth-token', refresh: 'r-new', expires: Date.now() + 86_400_000, domain: 'www.codebuddy.cn', uid: 'new-u' },
+  }))
+
+  assert.equal((await store.resolve()).accessToken, 'fresh-oauth-token')
+})
