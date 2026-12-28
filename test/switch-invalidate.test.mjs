@@ -134,3 +134,35 @@ test('provider 是按名字注册的，getRegisteredNativeProvider() 拿不到�
   )
   assert.notEqual(runtime.getRegisteredProviderConfig('workbuddy'), undefined)
 })
+
+test('同 uid 时桌面端更新的登录态优先于 auth.cn.json；不同 uid 时仍以 auth.cn.json 为准', async () => {
+  const box = sandbox()
+  const desktopDir = join(process.env['HOME'], '.workbuddy', 'auth')
+  mkdirSync(desktopDir, { recursive: true })
+  const desktopFile = join(desktopDir, 'workbuddy-desktop.info')
+
+  const now = Date.now()
+  const olderPlugin = {
+    format: 1,
+    accountId: 'u1',
+    auth: { accessToken: 'old-plugin-token', refreshToken: 'r1', expiresAt: now + 3_600_000, domain: 'www.workbuddy.cn' },
+    account: { uid: 'u1' },
+  }
+  const newerDesktop = {
+    format: 1,
+    accountId: 'u1',
+    auth: { accessToken: 'fresh-desktop-token', refreshToken: 'r2', expiresAt: now + 86_400_000, domain: 'www.workbuddy.cn' },
+    account: { uid: 'u1' },
+  }
+  writeFileSync(box.copyPath, JSON.stringify(olderPlugin))
+  writeFileSync(desktopFile, JSON.stringify(newerDesktop))
+
+  const { WorkBuddyCredentialStore } = await import('../src/provider/store.ts')
+  const sameUidStore = new WorkBuddyCredentialStore('cn')
+  assert.equal((await sameUidStore.resolve()).accessToken, 'fresh-desktop-token')
+
+  // 若用户 /wb use 切到了另一个账号 u2，桌面端的 u1 不能反客为主
+  writeFileSync(box.copyPath, JSON.stringify(documentOf('u2', 'u2-plugin-token')))
+  const diffUidStore = new WorkBuddyCredentialStore('cn')
+  assert.equal((await diffUidStore.resolve()).accessToken, 'u2-plugin-token')
+})

@@ -79,6 +79,7 @@ function upstreamBaseFor(credential: WorkBuddyCredential): string {
  */
 export function createWorkBuddyStream(
   resolveCredential: CredentialResolver,
+  onUnauthorized?: () => void,
 ): (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => AssistantMessageEventStream {
   return (model, context, options) => {
     const stream = createAssistantMessageEventStream()
@@ -122,6 +123,7 @@ export function createWorkBuddyStream(
             const result = await upstream.chatStream(credential, prepared, init?.signal ?? options?.signal)
             if (!result.ok) {
               const kind: UpstreamErrorKind = result.kind ?? 'server'
+              if (kind === 'session_dead') onUnauthorized?.()
               // 不能 `throw new Error(...)`：openai SDK 会把 fetch 抛出的非 APIError 一律包成
               // APIConnectionError("Connection error.")，HTTP 状态和真正的失败文本全丢失，
               // 宿主只看到「Connection error.」→ 既认不出限流也不会自动换号（issue #5 续）。

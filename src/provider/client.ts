@@ -158,7 +158,7 @@ export function classifyUpstreamError(status: number, body: string): UpstreamErr
   const lower = body.toLowerCase()
   if (HARD_CREDIT_MARKERS.some(m => lower.includes(m.toLowerCase()) || body.includes(m))) return 'hard_credit'
   if (businessCodeOf(body) === CODE_CREDITS_EXHAUSTED) return 'hard_credit'
-  if (SESSION_DEAD_MARKERS.some(m => body.includes(m))) return 'session_dead'
+  if (status === 401 || SESSION_DEAD_MARKERS.some(m => body.includes(m))) return 'session_dead'
   if (isAccountRestrictedBody(body)) return 'account_restricted'
   if (businessCodeOf(body) === CODE_CONTENT_POLICY) return 'policy_reject'
   if (isChannelRejectBody(body)) return 'channel_reject'
@@ -484,7 +484,7 @@ export class WorkBuddyUpstreamClient {
     }
 
     const stamp = (date: Date): string => `${date.getFullYear().toString().padStart(4, '0')}`
-      + ` ${(date.getMonth() + 1).toString().padStart(2, '0')} ${date.getDate().toString().padStart(2, '0')}`
+      + `-${(date.getMonth() + 1).toString().padStart(2, '0')}-${date.getDate().toString().padStart(2, '0')}`
       + ` ${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`
       + `:${date.getSeconds().toString().padStart(2, '0')}`
     const now = new Date()

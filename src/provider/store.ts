@@ -187,6 +187,17 @@ function pickBest(
   if (desktop.credential !== undefined) candidates.push(desktop.credential)
   candidates.push(...vault.values())
   if (candidates.length === 0) return undefined
+  // 同一账号下如果桌面端刚重新登录（expiresAtMs 更新），桌面端 live 文件优先于旧副本；
+  // 不同账号之间仍严格按来源排序（避免桌面端覆盖 /wb use 选中的其它账号）。
+  if (
+    own !== undefined
+    && desktop.credential !== undefined
+    && desktop.credential.uid !== ''
+    && desktop.credential.uid === own.uid
+    && desktop.credential.expiresAtMs > own.expiresAtMs
+  ) {
+    return desktop.credential
+  }
   // 排序：来源优先（已吊销的备份 expiresAt 可以很远，绝不能拿过期时间当主序）
   return candidates.sort((a, b) => SOURCE_RANK[a.source] - SOURCE_RANK[b.source]
     || b.expiresAtMs - a.expiresAtMs)[0]

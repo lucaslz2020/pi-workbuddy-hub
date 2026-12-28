@@ -173,3 +173,16 @@ test('#6 收尾帧自带 content 时：残余与尾文本按顺序合并到 fini
   assert.equal(contentOf(frames), '先 `code` 后一段收尾 `残')
   assert.equal(frames.filter(f => f === 'data: [DONE]').length, 1)
 })
+
+test('401 HTML（401 Authorization Required）被归类为 session_dead 并保留 401 状态', async () => {
+  const { classifyUpstreamError, KIND_STATUS, failureMessage } = await import('../src/provider/client.ts')
+  const { classifyError } = await import('../src/failover.ts')
+  const html401 = '<html><head><title>401 Authorization Required</title></head><body>openresty</body></html>'
+  const kind = classifyUpstreamError(401, html401)
+  assert.equal(kind, 'session_dead')
+  assert.equal(KIND_STATUS[kind], 401)
+  const msg = failureMessage(kind, 401, html401)
+  const verdict = classifyError({ status: KIND_STATUS[kind], message: msg })
+  assert.equal(verdict?.kind, 'revoked')
+  assert.equal(verdict?.switchAccount, true)
+})

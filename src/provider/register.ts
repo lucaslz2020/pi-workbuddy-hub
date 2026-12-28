@@ -170,7 +170,10 @@ function toModelConfigs(models: readonly WorkBuddyUpstreamModel[]): ProviderConf
 // ---------------------------------------------------------------------------
 
 function streamFor(region: Region) {
-  return createWorkBuddyStream(async () => storeFor(region).resolve())
+  return createWorkBuddyStream(
+    async () => storeFor(region).resolve(),
+    () => storeFor(region).invalidate(),
+  )
 }
 
 /** 把「模型列表」变成一个完整的 provider 配置。只此一份，别处不要再拼。 */
