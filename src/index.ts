@@ -60,7 +60,7 @@ import { classifyError, clearFault, isAvailable, pickNextAccount, setActiveUidLo
 import { displayContext, resolveMaskLevel } from './mask.ts'
 import { accountsPendingToday } from './runner.ts'
 import { activateAccount, activeUidFor, PROVIDER_IDS, setCredentialRefresher } from './switch.ts'
-import registerWorkBuddyProviders, { invalidateCredentialCache } from './provider/register.ts'
+import registerWorkBuddyProviders, { cancelBackgroundCatalogRefresh, invalidateCredentialCache } from './provider/register.ts'
 
 const LOG = '[workbuddy-hub]'
 
@@ -272,6 +272,7 @@ export default async function workbuddyHub(pi: ExtensionAPI): Promise<void> {
   pi.on('session_shutdown', () => {
     if (state.autoSign.timer !== undefined) clearTimeout(state.autoSign.timer)
     state.autoSign.timer = undefined
+    cancelBackgroundCatalogRefresh()
   })
 
   // ---- ⑤ /wb：唯一命令入口 ----

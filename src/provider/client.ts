@@ -445,7 +445,7 @@ export class WorkBuddyUpstreamClient {
     try {
       return await readCatalog(GLOBAL_CONFIG_PATH)
     } catch (error) {
-      if (regionOf(credential.domain) === 'global') throw error
+      if (timeout.aborted || regionOf(credential.domain) === 'global') throw error
       console.warn(`[workbuddy-hub] 国内模型目录 ${GLOBAL_CONFIG_PATH} 失败，回落到 ${MODELS_CATALOG_PATH}:`,
         error instanceof Error ? error.message : error)
       return await readCatalog(MODELS_CATALOG_PATH)
