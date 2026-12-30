@@ -16,7 +16,7 @@ import type { Region } from '../upstream.ts'
 
 export function clearStoredCredentials(region: Region): void {
   const dir = workbuddyDataDir()
-  for (const path of [join(dir, `auth.${region}.json`), join(dir, 'workbuddy-vault', region)]) {
+  for (const path of [join(dir, `auth.${region}.json`), join(dir, `catalog.${region}.json`), join(dir, 'workbuddy-vault', region)]) {
     try {
       if (existsSync(path)) rmSync(path, { recursive: true, force: true })
     } catch {

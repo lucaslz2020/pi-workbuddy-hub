@@ -33,9 +33,12 @@ import { WorkBuddyCredentialStore, type WorkBuddyUpstreamModel } from './store.t
 import { WorkBuddyUpstreamClient } from './client.ts'
 import { createWorkBuddyStream } from './stream.ts'
 import { oauthPoll, oauthStart, regionOfOAuthAccount } from './oauth.ts'
+import { join } from 'node:path'
 import { CN_CHAT_BASE, GLOBAL_BASE, type Region } from '../upstream.ts'
+import { UPSTREAM_TIMEOUT_MS } from './upstream.ts'
 import { PROVIDER_IDS, PROVIDER_NAMES } from '../switch.ts'
-import { accountIdOf, hasStableIdentity, saveBookAccount } from '../accounts.ts'
+import { accountIdOf, hasStableIdentity, saveBookAccount, workbuddyDataDir } from '../accounts.ts'
+import { isPlainObject, readJsonObject, writeJsonQuietly } from '../jsonfile.ts'
 import { clearFault } from '../failover.ts'
 import { clearStoredCredentials } from './auth-io.ts'
 
@@ -46,6 +49,7 @@ const REGIONS: readonly Region[] = ['cn', 'global']
 const stores = new Map<Region, WorkBuddyCredentialStore>()
 const catalogs = new Map<Region, readonly WorkBuddyUpstreamModel[]>()
 const catalogFetchedAt = new Map<Region, number>()
+const backgroundRefreshControllers = new Set<AbortController>()
 
 const CATALOG_REFRESH_MS = 10 * 60 * 1000
 
@@ -97,21 +101,74 @@ export function invalidateCredentialCache(providerId?: string): boolean {
 // 模型目录
 // ---------------------------------------------------------------------------
 
-async function fetchCatalog(region: Region, force = false): Promise<readonly WorkBuddyUpstreamModel[]> {
+interface CachedCatalog {
+  fetchedAt: number
+  models: readonly WorkBuddyUpstreamModel[]
+}
+
+function isOffline(): boolean {
+  const raw = (process.env['PI_OFFLINE'] ?? '').trim().toLowerCase()
+  return raw !== '' && raw !== '0' && raw !== 'false' && raw !== 'off' && raw !== 'no'
+}
+
+function catalogCachePath(region: Region): string {
+  return join(workbuddyDataDir(), `catalog.${region}.json`)
+}
+
+function isValidCachedModel(value: unknown): value is WorkBuddyUpstreamModel {
+  if (!isPlainObject(value)) return false
+  return typeof value['id'] === 'string' && value['id'] !== ''
+    && typeof value['name'] === 'string'
+    && typeof value['contextWindow'] === 'number' && Number.isFinite(value['contextWindow'])
+    && typeof value['maxTokens'] === 'number' && Number.isFinite(value['maxTokens'])
+}
+
+function readCatalogCache(region: Region): CachedCatalog | undefined {
+  const data = readJsonObject(catalogCachePath(region))
+  const fetchedAt = data['fetchedAt']
+  const models = data['models']
+  if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt)) return undefined
+  if (!Array.isArray(models) || models.length === 0 || !models.every(isValidCachedModel)) return undefined
+  return { fetchedAt, models }
+}
+
+function writeCatalogCache(region: Region, models: readonly WorkBuddyUpstreamModel[], fetchedAt: number): void {
+  writeJsonQuietly(catalogCachePath(region), { fetchedAt, models })
+}
+
+function modelsEqual(a: readonly WorkBuddyUpstreamModel[], b: readonly WorkBuddyUpstreamModel[]): boolean {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+/** 取消启动时发起的后台模型目录刷新（会话退出时调用，避免拖慢进程退出）。 */
+export function cancelBackgroundCatalogRefresh(): void {
+  for (const controller of backgroundRefreshControllers) controller.abort()
+  backgroundRefreshControllers.clear()
+}
+
+async function fetchCatalog(
+  region: Region,
+  force = false,
+  signal?: AbortSignal,
+): Promise<readonly WorkBuddyUpstreamModel[]> {
   const cached = catalogs.get(region)
   const fetchedAt = catalogFetchedAt.get(region) ?? 0
   if (!force && cached !== undefined && Date.now() - fetchedAt < CATALOG_REFRESH_MS) return cached
 
   try {
     const credential = await storeFor(region).resolve()
-    const models = await new WorkBuddyUpstreamClient().fetchModels(credential)
+    const models = await new WorkBuddyUpstreamClient().fetchModels(credential, signal)
     if (models.length > 0) {
+      const now = Date.now()
       catalogs.set(region, models)
-      catalogFetchedAt.set(region, Date.now())
+      catalogFetchedAt.set(region, now)
+      writeCatalogCache(region, models, now)
       return models
     }
   } catch (error) {
-    log(`${region} 模型目录刷新失败: ${error instanceof Error ? error.message : String(error)}`)
+    if (!signal?.aborted) {
+      log(`${region} 模型目录刷新失败: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
   if (cached !== undefined) return cached
 
@@ -119,6 +176,32 @@ async function fetchCatalog(region: Region, force = false): Promise<readonly Wor
   catalogs.set(region, fallback)
   catalogFetchedAt.set(region, Date.now())
   return fallback
+}
+
+function refreshCatalogInBackground(
+  pi: ExtensionAPI,
+  region: Region,
+  previousModels: readonly WorkBuddyUpstreamModel[],
+): void {
+  const controller = new AbortController()
+  backgroundRefreshControllers.add(controller)
+  const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS)
+  timer.unref?.()
+
+  void (async () => {
+    try {
+      const models = await fetchCatalog(region, true, controller.signal)
+      if (controller.signal.aborted) return
+      if (models.length > 0 && !modelsEqual(models, previousModels)) {
+        registerRegion(pi, region, models)
+      }
+    } catch {
+      // 后台刷新失败不影响当前已注册的缓存目录
+    } finally {
+      clearTimeout(timer)
+      backgroundRefreshControllers.delete(controller)
+    }
+  })()
 }
 
 /** 模型显示名：裸名，或 `名字 · x0.79`。 */
@@ -283,11 +366,26 @@ function providerRegionOf(model: { provider?: string }): Region {
 // ---------------------------------------------------------------------------
 
 export default async function registerWorkBuddyProviders(pi: ExtensionAPI): Promise<void> {
-  // 启动：读凭据 → 拉目录 → 两个区域都注册
+  // 启动：读凭据 → 优先读磁盘缓存（过期后台刷新，离线跳过网络）→ 两个区域都注册
   for (const region of REGIONS) {
     try {
       if ((await storeFor(region).status()).signedIn) {
-        registerRegion(pi, region, await fetchCatalog(region, true))
+        const disk = readCatalogCache(region)
+        if (disk !== undefined) {
+          catalogs.set(region, disk.models)
+          catalogFetchedAt.set(region, disk.fetchedAt)
+        }
+
+        if (isOffline()) {
+          registerRegion(pi, region, disk?.models ?? fallbackModelsFor(region))
+        } else if (disk !== undefined) {
+          registerRegion(pi, region, disk.models)
+          if (Date.now() - disk.fetchedAt >= CATALOG_REFRESH_MS) {
+            refreshCatalogInBackground(pi, region, disk.models)
+          }
+        } else {
+          registerRegion(pi, region, await fetchCatalog(region, true))
+        }
       } else {
         // 没账号也要注册：它的登录卡片就是这个区域的登录入口
         registerRegion(pi, region, fallbackModelsFor(region).slice(0, 3))
